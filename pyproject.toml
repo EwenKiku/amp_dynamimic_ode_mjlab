@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dynamimic"
+version = "0.1.0"
+description = "DynaMimic physics-informed differentiable world model + Differentiable AMP + ODE policy for humanoid locomotion on ThirdParty/mjlab."
+requires-python = ">=3.11,<3.15"
+dependencies = [
+  "torch>=2.14.0",
+  "mujoco~=3.16.0",
+  "mujoco-warp~=3.16.0",
+  "warp-lang>=1.15.0",
+  "numpy",
+  "pyyaml",
+  "onnx",
+  "onnxscript>=0.5.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

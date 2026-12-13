@@ -81,3 +81,12 @@ def rp1_amp_rl_cfg() -> RlCfg:
             pi_clip_value=0.1,
         ),
     )
+
+
+def rp1_amp_rough_rl_cfg() -> RlCfg:
+    """RL config for RP1-AMP-Rough (disables asymmetric world-coord mirroring, keeps pi_sym + disc_mirror)."""
+    cfg = rp1_amp_rl_cfg()
+    cfg.wm.mirror = 0.0
+    cfg.policy.pi_mirror = 0.0
+    cfg.policy.pi_sym = 0.5
+    return cfg

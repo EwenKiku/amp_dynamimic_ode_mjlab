@@ -58,6 +58,7 @@ class RewardCtx(NamedTuple):
     fv: torch.Tensor | None
     fz: torch.Tensor | None
     fxy: torch.Tensor | None
+    foot_ground_z: torch.Tensor | None
     total_weight: float
 
 
@@ -188,7 +189,8 @@ def feet_clearance(
     """Reward lifting the swinging foot toward ``target_height`` above ground, gated by command progress."""
     assert ctx.fp is not None and ctx.fz is not None
     swing = 1.0 - torch.sigmoid((ctx.fz - contact_force_threshold) / 5.0)
-    clearance = (ctx.fp[..., 2] - foot_height_offset).clamp_min(0.0)
+    z_rel = ctx.fp[..., 2] if ctx.foot_ground_z is None else (ctx.fp[..., 2] - ctx.foot_ground_z)
+    clearance = (z_rel - foot_height_offset).clamp_min(0.0)
     lift = torch.tanh(2.0 * clearance / max(target_height, 1e-3))
     gate = _progress_gate(ctx.v_yaw, ctx.w, ctx.cmd, command_threshold, min_progress_ratio)
     upright = ctx.R[..., 2, 2].clamp(0.0, 1.0)
@@ -240,6 +242,7 @@ def compute_reward_terms(
     feet_idx: list[int],
     foot_forces: torch.Tensor | None = None,
     total_weight: float = 300.0,
+    heightfield=None,
 ) -> dict[str, torch.Tensor]:
     """Evaluate all active reward terms dynamically from ``active_terms`` (per-second units)."""
     p, R, v, w, q, qd = S
@@ -249,13 +252,15 @@ def compute_reward_terms(
     w_b = mv3(Rt, w)
     g_b = -R[..., 2, :]
 
-    fp = fv = fz = fxy = None
+    fp = fv = fz = fxy = foot_ground_z = None
     if foot_forces is not None and any(needs_foot for _, _, _, _, needs_foot in active_terms):
         bp, _, bv, _ = kin.forward(p, R, v, w, q, qd)
         fp = bp[..., feet_idx, :]
         fv = bv[..., feet_idx, :]
         fz = foot_forces[..., 2]
         fxy = torch.sqrt((foot_forces[..., :2] ** 2).sum(-1) + 1e-6)
+        if heightfield is not None:
+            foot_ground_z = heightfield.query_height(fp[..., :2])
 
     ctx = RewardCtx(
         p=p, R=R, v=v, w=w, q=q, qd=qd,
@@ -263,7 +268,7 @@ def compute_reward_terms(
         cmd=cmd, a=a, a_prev=a_prev,
         default_q=default_q, stand_joint_w=stand_joint_w,
         soft_lo=soft_lo, soft_hi=soft_hi,
-        fp=fp, fv=fv, fz=fz, fxy=fxy, total_weight=total_weight,
+        fp=fp, fv=fv, fz=fz, fxy=fxy, foot_ground_z=foot_ground_z, total_weight=total_weight,
     )
 
     terms: dict[str, torch.Tensor] = {}

@@ -29,8 +29,9 @@ def base_height(
     soft: bool = False,
     min_height: float = 0.35,
     softness: float = 0.02,
+    ground_z: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    z = S[0][..., 2]
+    z = S[0][..., 2] if ground_z is None else (S[0][..., 2] - ground_z)
     if soft:
         return torch.sigmoid((z - min_height) / softness)
     return z < min_height
@@ -42,7 +43,9 @@ def bad_orientation(
     soft: bool = False,
     max_tilt_deg: float = 60.0,
     softness: float = 0.04,
+    ground_z: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    del ground_z
     up_z = S[1][..., 2, 2]
     min_cos = math.cos(math.radians(max_tilt_deg))
     if soft:
@@ -66,19 +69,27 @@ def compile_termination_terms(
     return tuple((name, resolve_termination_fn(cfg.func), dict(cfg.params)) for name, cfg in terms.items())
 
 
-def eval_termination(S, active_terms: tuple[ActiveTerminationTerm, ...]) -> torch.Tensor:
+def eval_termination(
+    S,
+    active_terms: tuple[ActiveTerminationTerm, ...],
+    ground_z: torch.Tensor | None = None,
+) -> torch.Tensor:
     if not active_terms:
         return torch.zeros(S[0].shape[:-1], dtype=torch.bool, device=S[0].device)
-    out = active_terms[0][1](S, soft=False, **active_terms[0][2])
+    out = active_terms[0][1](S, soft=False, ground_z=ground_z, **active_terms[0][2])
     for _, fn, params in active_terms[1:]:
-        out = out | fn(S, soft=False, **params)
+        out = out | fn(S, soft=False, ground_z=ground_z, **params)
     return out
 
 
-def eval_soft_termination(S, active_terms: tuple[ActiveTerminationTerm, ...]) -> torch.Tensor:
+def eval_soft_termination(
+    S,
+    active_terms: tuple[ActiveTerminationTerm, ...],
+    ground_z: torch.Tensor | None = None,
+) -> torch.Tensor:
     if not active_terms:
         return torch.zeros(S[0].shape[:-1], dtype=S[0].dtype, device=S[0].device)
-    alive = active_terms[0][1](S, soft=True, **active_terms[0][2])
+    alive = active_terms[0][1](S, soft=True, ground_z=ground_z, **active_terms[0][2])
     for _, fn, params in active_terms[1:]:
-        alive = alive * fn(S, soft=True, **params)
+        alive = alive * fn(S, soft=True, ground_z=ground_z, **params)
     return 1.0 - alive

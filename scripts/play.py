@@ -24,17 +24,19 @@ for p in (os.path.join(ROOT, "ThirdParty", "mjlab", "src"), os.path.join(ROOT, "
 import mujoco  # noqa: E402
 import torch  # noqa: E402
 
-from dynamimic import DynaMimicRunner, ObservationCfg, build_policy_from_ckpt, ckpt_robot_name  # noqa: E402
+from dynamimic import DynaMimicRunner, ObservationCfg, SimCfg, TerrainCfg, build_policy_from_ckpt, ckpt_robot_name  # noqa: E402
 from dynamimic.dr import XiLayout  # noqa: E402
 from dynamimic.env import LocomotionSim, make_sim  # noqa: E402
 from dynamimic.kinematics import Kinematics  # noqa: E402
 from dynamimic.mdp import MDP  # noqa: E402
 from dynamimic.motion import CONTROL_DT  # noqa: E402
 from dynamimic.robot import get_robot  # noqa: E402
+from tasks import load_task_cfg  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Play or evaluate a trained DynaMimic AMP locomotion policy.")
+    p.add_argument("task", nargs="?", default=None, help="optional task ID (e.g. RP1-AMP-Flat, RP1-AMP-Rough)")
     p.add_argument("--ckpt", type=str, required=True, help="checkpoint .pt file")
     p.add_argument("--robot", type=str, default=None, help="override robot name (defaults to checkpoint's robot)")
     p.add_argument("--eval", action="store_true", help="batch-evaluate omnidirectional velocity tracking on GPU")
@@ -52,7 +54,13 @@ def parse_args() -> argparse.Namespace:
 
 
 @torch.no_grad()
-def play_locomotion(args: argparse.Namespace, ck: dict, robot_name: str) -> None:
+def play_locomotion(
+    args: argparse.Namespace,
+    ck: dict,
+    robot_name: str,
+    terrain_cfg: TerrainCfg = TerrainCfg(kind="plane"),
+    sim_cfg: SimCfg = SimCfg(),
+) -> None:
     dev = args.device
     robot = get_robot(robot_name)
     kin = Kinematics(robot, dev)
@@ -62,7 +70,7 @@ def play_locomotion(args: argparse.Namespace, ck: dict, robot_name: str) -> None
     )
     pi, Hh = build_policy_from_ckpt(ck, robot, dev)
 
-    env = LocomotionSim(make_sim(), 1, robot, mdp, dev, eval_mode=True)
+    env = LocomotionSim(make_sim(sim_cfg), 1, robot, mdp, dev, terrain_cfg=terrain_cfg, eval_mode=True)
     env.set_command(args.vx, args.vy, args.wz)
     env_ids = torch.zeros(1, dtype=torch.long, device=dev)
 
@@ -121,7 +129,10 @@ def play_locomotion(args: argparse.Namespace, ck: dict, robot_name: str) -> None
 def main() -> None:
     args = parse_args()
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    robot_name = args.robot or ckpt_robot_name(ck)
+    task_env = load_task_cfg(args.task).env if args.task else None
+    robot_name = args.robot or (task_env.robot if task_env is not None else ckpt_robot_name(ck))
+    terrain_cfg = task_env.terrain if task_env is not None else TerrainCfg(kind="plane")
+    sim_cfg = task_env.sim if task_env is not None else SimCfg()
 
     if args.eval:
         res = DynaMimicRunner.evaluate_checkpoint(
@@ -138,7 +149,7 @@ def main() -> None:
                 json.dump(res, fp, indent=2)
         return
 
-    play_locomotion(args, ck, robot_name)
+    play_locomotion(args, ck, robot_name, terrain_cfg=terrain_cfg, sim_cfg=sim_cfg)
 
 
 if __name__ == "__main__":

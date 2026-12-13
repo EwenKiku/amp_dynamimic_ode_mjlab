@@ -18,12 +18,13 @@ from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 from mjlab.utils.lab_api.math import quat_apply_inverse
 
-from .config import CommandCfg, EventsCfg, SimCfg
+from .config import CommandCfg, EventsCfg, SimCfg, TerrainCfg
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state, is_standing_cmd
 from .motion import CONTROL_DT
 from .robot import RobotSpec
 from .rotations import mat_to_quat, mv3, quat_to_mat, so3_exp, yaw_mat
+from .terrains import HeightField, build_terrain_entity_cfg
 
 
 def _dev_scalar(t: torch.Tensor, v) -> torch.Tensor:
@@ -126,11 +127,15 @@ def _accumulate_support_wrenches_kernel(
     wp.atomic_add(out_w, wid, sub_idx, sup, 5, n_b[2] * n_scale)
 
 
-def make_scene_cfg(robot: RobotSpec, num_envs: int, support_bodies: tuple[str, ...] | list[str] | None = None) -> SceneCfg:
+def make_scene_cfg(
+    robot: RobotSpec,
+    num_envs: int,
+    terrain_cfg: TerrainCfg = TerrainCfg(),
+) -> SceneCfg:
     return SceneCfg(
         num_envs=num_envs,
         env_spacing=0.0,
-        terrain=TerrainEntityCfg(terrain_type="plane"),
+        terrain=build_terrain_entity_cfg(terrain_cfg),
         entities={"robot": robot.robot_cfg()},
     )
 
@@ -166,6 +171,7 @@ class LocomotionSim:
         amp_data=None,
         cmd_cfg: CommandCfg = CommandCfg(),
         events_cfg: EventsCfg = EventsCfg(),
+        terrain_cfg: TerrainCfg = TerrainCfg(),
         gamma: float = 0.99,
         eval_mode: bool = False,
         max_episode_steps: int = 1000,
@@ -174,12 +180,19 @@ class LocomotionSim:
         wrench_moment_scale: float = 0.1,
     ):
         self.device = device
+        self.terrain_cfg = terrain_cfg
         self.support_bodies = list(support_bodies) if support_bodies else None
-        self.scene = Scene(make_scene_cfg(robot, num_envs, self.support_bodies), device=device)
+        self.scene = Scene(make_scene_cfg(robot, num_envs, terrain_cfg), device=device)
         self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
         if hasattr(self.sim.wp_model.opt, "warn_overflow") and hasattr(mjwarp, "OverflowType"):
             self.sim.wp_model.opt.warn_overflow &= ~int(mjwarp.OverflowType.EPA_HORIZON)
         self.scene.initialize(mj_model=self.sim.mj_model, model=self.sim.model, data=self.sim.data)
+        self.heightfield = (
+            HeightField.from_mj_model(self.sim.mj_model, device, resolution=terrain_cfg.heightfield_res)
+            if terrain_cfg.kind != "plane"
+            else None
+        )
+        mdp.set_heightfield(self.heightfield)
         self.robot = self.scene["robot"]
         assert list(self.robot.joint_names) == list(robot.joint_names), self.robot.joint_names
 
@@ -329,11 +342,30 @@ class LocomotionSim:
         idx = self.robot.indexing
         root_q = self.sim.data.qpos[:, idx.free_joint_q_adr]
         root_v = self.sim.data.qvel[:, idx.free_joint_v_adr]
-        p = root_q[:, :3] - self.scene.env_origins
+        # On procedural rough terrain, keep world position so GPU HeightField queries stay exact everywhere.
+        p = root_q[:, :3].clone() if self.heightfield is not None else (root_q[:, :3] - self.scene.env_origins)
         R = quat_to_mat(root_q[:, 3:7])
         w = (R @ root_v[:, 3:6].unsqueeze(-1)).squeeze(-1)
         d = self.robot.data
         return (p, R, root_v[:, :3].clone(), w, d.joint_pos.clone(), d.joint_vel.clone())
+
+    @torch.no_grad()
+    def update_terrain_curriculum(self) -> float | None:
+        """Promote/demote env terrain difficulty levels based on distance traversed from patch origin."""
+        if self.heightfield is None or not self.terrain_cfg.curriculum or self.scene.terrain is None:
+            return None
+        terrain = self.scene.terrain
+        if terrain.terrain_origins is None:
+            return None
+        idx = self.robot.indexing
+        root_xy = self.sim.data.qpos[:, idx.free_joint_q_adr][:, :2]
+        dist = (root_xy - self.scene.env_origins[:, :2]).norm(dim=-1)
+        patch_span = min(self.terrain_cfg.patch_size)
+        move_up = (dist > 0.45 * patch_span) & (self.ep_step > 100)
+        move_down = (dist < 0.15 * patch_span) & (self.ep_step < 50) & (~move_up)
+        all_ids = torch.arange(self.N, device=self.device)
+        terrain.update_env_origins(all_ids, move_up, move_down)
+        return float(terrain.terrain_levels.float().mean().item())
 
     def observe(self) -> torch.Tensor:
         o = self.mdp.obs(self.state(), self.a_prev, self.xi, self.cmd)

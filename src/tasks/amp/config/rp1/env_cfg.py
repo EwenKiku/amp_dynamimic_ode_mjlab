@@ -25,6 +25,7 @@ from dynamimic.config import (
     RewardTermCfg,
     SimCfg,
     StartupDRCfg,
+    TerrainCfg,
     TerminationTermCfg,
 )
 
@@ -193,9 +194,40 @@ def rp1_amp_env_cfg() -> EnvCfg:
     return EnvCfg(
         robot="rp1",
         sim=_sim(),
+        terrain=TerrainCfg(kind="plane"),
         observations=_observations(),
         commands=_commands(),
         rewards=_rewards(),
         events=_events(),
         terminations=_terminations(),
     )
+
+
+def rp1_amp_rough_env_cfg() -> EnvCfg:
+    """Assemble RP1-AMP-Rough: procedural slopes, rough noise, waves, and small steps with curriculum."""
+    cfg = rp1_amp_env_cfg()
+    cfg.sim.njmax = 600
+    cfg.sim.nconmax = 192
+    cfg.terrain = TerrainCfg(
+        kind="rough",
+        num_rows=6,
+        num_cols=6,
+        patch_size=(8.0, 8.0),
+        border_width=10.0,
+        curriculum=True,
+        max_init_level=2,
+        heightfield_res=0.05,
+        flat_prop=0.15,
+        rough_prop=0.30,
+        slope_prop=0.25,
+        wave_prop=0.15,
+        stairs_prop=0.15,
+        rough_noise_range=(0.01, 0.06),
+        slope_range=(0.0, 0.22),
+        wave_amplitude_range=(0.01, 0.08),
+        step_height_range=(0.01, 0.05),
+    )
+    # Slightly conservative max speed on blind rough terrain
+    cfg.commands.lin_vel_x = (-0.5, 1.8)
+    cfg.commands.lin_vel_y = (-0.5, 0.5)
+    return cfg

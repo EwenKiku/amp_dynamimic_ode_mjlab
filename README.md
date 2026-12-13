@@ -40,8 +40,9 @@ pip install --no-build-isolation --no-deps -e ./ThirdParty/mjlab -e .
 # 0. 查看所有已注册任务
 python scripts/list_envs.py
 
-# 1. 训练 RP1 全向拟人行走（自动建时间戳目录，保存 params/*.yaml 与 TensorBoard 日志）
+# 1. 训练 RP1 平地或复杂地形（自动建时间戳目录，保存 params/*.yaml 与 TensorBoard 日志）
 python scripts/train.py RP1-AMP-Flat --run-name baseline
+python scripts/train.py RP1-AMP-Rough --run-name rough_v1
 
 #    查看 TensorBoard（含单项奖励拆分、速度误差、WM 与 AMP 判别器曲线）
 tensorboard --logdir logs/rp1_amp_dynamimic
@@ -103,6 +104,8 @@ amp_dynamimic_ode_mjlab/
         ├── env.py            # 基于 ThirdParty/mjlab 的 LocomotionSim 与接触力旋量采集
         ├── mdp.py            # 行走观测、软终止、站立解耦与 AMP 判别器特征
         ├── rewards.py        # 独立可微纯张量奖励函数库（同步驱动 BPTT 与 TensorBoard 单项监控）
+        ├── terminations.py   # 可插拔硬/软终止函数库（支持相对地形高度）
+        ├── terrains.py       # 多地形生成器封装与 GPU 可微 HeightField（高度/坡度查询）
         ├── motion.py         # 50 Hz 控制步长常量与 .pkl 动作加载器
         ├── dr.py & mirror.py # 域随机化与全链路矢状面左右镜像（状态/观测/动作/力旋量）
         ├── kinematics.py     # MJCF 解析的 PyTorch 可微前向运动学

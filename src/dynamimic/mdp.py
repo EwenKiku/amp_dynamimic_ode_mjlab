@@ -11,7 +11,7 @@ from .kinematics import Kinematics
 from .motion import CONTROL_DT
 from .rewards import compile_reward_terms, compute_reward_terms, is_standing_cmd
 from .robot import RobotSpec
-from .rotations import mv3
+from .rotations import mv3, yaw_mat
 from .terminations import (
     compile_termination_terms,
     default_terminations,
@@ -65,11 +65,12 @@ def unflatten_state(x: torch.Tensor):
     return p, R, v, w, q, qd
 
 
-def invariant_features(S) -> torch.Tensor:
-    """Heading-invariant robot state (height, gravity, body linear/angular velocities, joint pos/vel)."""
+def invariant_features(S, ground_z: torch.Tensor | None = None) -> torch.Tensor:
+    """Heading-invariant robot state (relative height, gravity, body linear/angular velocities, joint pos/vel)."""
     p, R, v, w, q, qd = S
     Rt = R.transpose(-1, -2)
-    return torch.cat((p[..., 2:3], -R[..., 2, :], mv3(Rt, v), mv3(Rt, w), q, qd), -1)
+    h = p[..., 2:3] if ground_z is None else (p[..., 2:3] - ground_z.unsqueeze(-1))
+    return torch.cat((h, -R[..., 2, :], mv3(Rt, v), mv3(Rt, w), q, qd), -1)
 
 
 class MDP:
@@ -82,10 +83,12 @@ class MDP:
         obs_cfg: ObservationCfg = ObservationCfg(),
         rew_cfg: dict[str, RewardTermCfg] | None = None,
         term_cfg: dict[str, TerminationTermCfg] | None = None,
+        heightfield=None,
     ):
         self.kin = kin
         self.robot = robot
         self.obs_cfg = obs_cfg
+        self.heightfield = heightfield
         self.rew_cfg: dict[str, RewardTermCfg] = dict(rew_cfg) if rew_cfg is not None else {}
         self._active_rewards = compile_reward_terms(self.rew_cfg)
         self.term_cfg: dict[str, TerminationTermCfg] = (
@@ -106,7 +109,7 @@ class MDP:
         self.num_j = J
         self.obs_dim = obs_dim(J)
         self.xi_dim = xi_dim
-        self.critic_dim = inv_dim(J) + 4 + xi_dim
+        self.critic_dim = inv_dim(J) + 4 + xi_dim + (4 if heightfield is not None else 0)
         self.obs_noise = obs_noise(obs_cfg, J).to(dev)
 
         tracked_names = [kin.body_names[i] for i in kin.tracked_idx]
@@ -129,6 +132,11 @@ class MDP:
             else:
                 stand_w.append(1.0)
         self.stand_joint_w = torch.tensor(stand_w, dtype=torch.float32, device=dev)
+
+    def set_heightfield(self, heightfield) -> None:
+        """Attach a GPU ``HeightField`` after simulator compilation and update ``critic_dim``."""
+        self.heightfield = heightfield
+        self.critic_dim = inv_dim(self.num_j) + 4 + self.xi_dim + (4 if heightfield is not None else 0)
 
     def obs(self, S, a_prev: torch.Tensor, xi: torch.Tensor, cmd: torch.Tensor) -> torch.Tensor:
         """Noise-free proprioceptive observation + 3D velocity command."""
@@ -179,6 +187,7 @@ class MDP:
             feet_idx=self.feet,
             foot_forces=foot_forces,
             total_weight=total_weight,
+            heightfield=self.heightfield,
         )
 
     def reward(
@@ -196,14 +205,28 @@ class MDP:
             return torch.zeros_like(S[0][..., 0])
         return sum(terms.values()) * CONTROL_DT
 
+    def _ground_z(self, S) -> torch.Tensor | None:
+        return self.heightfield.query_height(S[0][..., :2]) if self.heightfield is not None else None
+
     def termination(self, S) -> torch.Tensor:
-        return eval_termination(S, self._active_terms)
+        return eval_termination(S, self._active_terms, ground_z=self._ground_z(S))
 
     def soft_termination(self, S) -> torch.Tensor:
         """Differentiable termination probability for imagined rollouts."""
-        return eval_soft_termination(S, self._active_terms)
+        return eval_soft_termination(S, self._active_terms, ground_z=self._ground_z(S))
 
     def critic_features(self, S, cmd: torch.Tensor, xi_n: torch.Tensor) -> torch.Tensor:
-        """Privileged critic state features: invariant state, velocity command, standing flag, and sim context."""
+        """Privileged critic state features: invariant state, velocity command, standing flag, sim context, and optional terrain."""
         still = is_standing_cmd(cmd, self.standing_threshold).float().unsqueeze(-1)
-        return torch.cat((invariant_features(S), cmd, still, xi_n), -1)
+        if self.heightfield is None:
+            return torch.cat((invariant_features(S), cmd, still, xi_n), -1)
+        p, R, v, w, q, qd = S
+        base_h, base_slope = self.heightfield.query_height_and_slope(p[..., :2])
+        # Rotate world XY slope into heading frame
+        Ht = yaw_mat(R).transpose(-1, -2)
+        slope_3 = torch.cat((base_slope, torch.zeros_like(base_h).unsqueeze(-1)), dim=-1)
+        slope_h = mv3(Ht, slope_3)[..., :2]
+        bp = self.kin.forward(p, R, v, w, q, qd)[0]
+        fp = bp[..., self.feet, :]
+        foot_clr = fp[..., 2] - self.heightfield.query_height(fp[..., :2])
+        return torch.cat((invariant_features(S, ground_z=base_h), cmd, still, xi_n, slope_h, foot_clr), -1)

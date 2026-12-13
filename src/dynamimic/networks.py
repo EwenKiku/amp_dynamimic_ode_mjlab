@@ -94,6 +94,7 @@ class DynaMimicWorldModel(nn.Module):
         use_prev_action: bool = True,
         hidden: tuple[int, ...] = (1024, 1024, 1024),
         dt: float = 0.02,
+        heightfield=None,
     ):
         super().__init__()
         self.dyn = dyn
@@ -101,7 +102,9 @@ class DynaMimicWorldModel(nn.Module):
         self.num_support = dyn.num_support
         self.use_prev_action = use_prev_action
         self.dt = dt
-        self.in_dim = inv_dim(self.num_j) + self.num_j * (2 if use_prev_action else 1) + xi_dim + self.num_support * 7
+        self.heightfield = heightfield
+        link_feat_dim = 9 if heightfield is not None else 7
+        self.in_dim = inv_dim(self.num_j) + self.num_j * (2 if use_prev_action else 1) + xi_dim + self.num_support * link_feat_dim
         self.wrench_dim = 4 * self.num_support * 6
         self.res_dim = dyn.nv
         self.out_dim = self.wrench_dim + self.res_dim
@@ -117,13 +120,22 @@ class DynaMimicWorldModel(nn.Module):
         p, R = S[0], S[1]
         Ht = yaw_mat(R).transpose(-1, -2)
         link_p, link_v = self.dyn.support_kinematics(S)
-        link_z = link_p[..., 2:3]
         link_rel_p = mv3(Ht.unsqueeze(-3), link_p - p.unsqueeze(-2))
         link_rel_v = mv3(Ht.unsqueeze(-3), link_v)
-        link_feat = torch.cat((link_z, link_rel_p, link_rel_v), -1).flatten(-2)
+        if self.heightfield is None:
+            inv = invariant_features(S)
+            link_feat = torch.cat((link_p[..., 2:3], link_rel_p, link_rel_v), -1).flatten(-2)
+        else:
+            base_h = self.heightfield.query_height(p[..., :2])
+            inv = invariant_features(S, ground_z=base_h)
+            link_h, link_slope = self.heightfield.query_height_and_slope(link_p[..., :2])
+            link_z_rel = link_p[..., 2:3] - link_h.unsqueeze(-1)
+            slope_3 = torch.cat((link_slope, torch.zeros_like(link_h).unsqueeze(-1)), dim=-1)
+            link_slope_h = mv3(Ht.unsqueeze(-3), slope_3)[..., :2]
+            link_feat = torch.cat((link_z_rel, link_slope_h, link_rel_p, link_rel_v), -1).flatten(-2)
         if self.use_prev_action:
-            return torch.cat((invariant_features(S), a, a_prev, xi_n, link_feat), -1)
-        return torch.cat((invariant_features(S), a, xi_n, link_feat), -1)
+            return torch.cat((inv, a, a_prev, xi_n, link_feat), -1)
+        return torch.cat((inv, a, xi_n, link_feat), -1)
 
     def predict_forces(
         self, S, a: torch.Tensor, a_prev: torch.Tensor, xi: torch.Tensor, xi_n: torch.Tensor

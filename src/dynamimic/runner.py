@@ -238,6 +238,7 @@ class DynaMimicRunner:
             amp_data=self.amp_data,
             cmd_cfg=ec.commands,
             events_cfg=ec.events,
+            terrain_cfg=ec.terrain,
             gamma=pc.gamma,
             max_episode_steps=ec.sim.max_episode_steps,
             rsi_prob=ec.sim.rsi_prob,
@@ -260,6 +261,7 @@ class DynaMimicRunner:
             use_prev_action=self.act_lag[1] > 0,
             hidden=tuple(wc.hidden),
             dt=CONTROL_DT,
+            heightfield=self.env.heightfield,
         ).to(device)
         act_lo, act_hi = _ode_action_bounds(self.kin, robot, pc.ode_action_margin, device)
         self.pi = Policy(
@@ -340,18 +342,25 @@ class DynaMimicRunner:
             del ck
         elif rc.init:
             ck = torch.load(rc.init, map_location=device, weights_only=False)
-            if "wm" in ck:
-                self.wm.load_state_dict(ck["wm"])
+            loaded, skipped = [], []
+            for key, mod in (("wm", self.wm), ("critic", self.critic), ("disc", self.disc)):
+                if key not in ck:
+                    continue
+                try:
+                    mod.load_state_dict(ck[key])
+                    loaded.append(key)
+                except RuntimeError:
+                    skipped.append(key)
             if "pi" in ck:
                 self.pi.load_state_dict(ck.get("pi_live", ck["pi"]))
-            if "critic" in ck:
-                self.critic.load_state_dict(ck["critic"])
-            if "disc" in ck:
-                self.disc.load_state_dict(ck["disc"])
+                loaded.append("pi")
             if self.pi_avg is not None and "pi" in ck:
                 self.pi_avg.module.load_state_dict(ck["pi"])
                 self.pi_avg.n_averaged.fill_(1)
-            print(f"init: loaded weights from {rc.init} (it {ck.get('iteration', '?')})", flush=True)
+            msg = f"init: loaded {loaded} from {rc.init} (it {ck.get('iteration', '?')})"
+            if skipped:
+                msg += f"; skipped {skipped} (input dim changed)"
+            print(msg, flush=True)
             del ck
 
         self._pi_avg_n: int = int(self.pi_avg.n_averaged) if self.pi_avg is not None else 0
@@ -1093,6 +1102,7 @@ class DynaMimicRunner:
                     f" ep_len {m['ep_len']:.1f} term {m['term_frac']:.2f} | {m['it_per_s']:.2f} it/s",
                     flush=True,
                 )
+                terrain_lvl = self.env.update_terrain_curriculum()
                 if tb_writer is not None:
                     step = m["iteration"]
                     tb_scalars = {
@@ -1125,6 +1135,8 @@ class DynaMimicRunner:
                     }
                     for tag, val in tb_scalars.items():
                         tb_writer.add_scalar(tag, val, step)
+                    if terrain_lvl is not None:
+                        tb_writer.add_scalar("Terrain/mean_level", terrain_lvl, step)
                     for name, val in self._sample_reward_breakdown().items():
                         tb_writer.add_scalar(f"Reward/{name}", val, step)
                 self.wm_skip.zero_()

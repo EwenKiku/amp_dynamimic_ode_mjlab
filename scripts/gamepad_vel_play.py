@@ -48,7 +48,7 @@ import mujoco  # noqa: E402
 from mujoco import viewer as mj_viewer  # noqa: E402
 import torch  # noqa: E402
 
-from dynamimic import ObservationCfg, build_policy_from_ckpt, ckpt_robot_name  # noqa: E402
+from dynamimic import ObservationCfg, SimCfg, TerrainCfg, build_policy_from_ckpt, ckpt_robot_name  # noqa: E402
 from dynamimic.dr import XiLayout  # noqa: E402
 from dynamimic.env import LocomotionSim, make_sim  # noqa: E402
 from dynamimic.kinematics import Kinematics  # noqa: E402
@@ -56,6 +56,7 @@ from dynamimic.mdp import MDP  # noqa: E402
 from dynamimic.motion import CONTROL_DT  # noqa: E402
 from dynamimic.robot import get_robot  # noqa: E402
 from dynamimic.rotations import mv3, yaw_mat  # noqa: E402
+from tasks import load_task_cfg  # noqa: E402
 
 # (vx, vy, yaw) multipliers. Same layout as teleop_twist_keyboard moveBindings.
 _MOVE: dict[str, tuple[int, int, int]] = {
@@ -341,6 +342,7 @@ def _update_velocity_figures(
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Keyboard teleop playback for DynaMimic AMP locomotion.")
+    p.add_argument("task", nargs="?", default=None, help="optional task ID (e.g. RP1-AMP-Flat, RP1-AMP-Rough)")
     p.add_argument("--ckpt", "--checkpoint-file", dest="ckpt", type=str, required=True, help="checkpoint .pt file")
     p.add_argument("--robot", type=str, default=None, help="override robot name (defaults to checkpoint's robot)")
     p.add_argument("--device", type=str, default="cuda:0")
@@ -358,7 +360,11 @@ def main() -> None:
     args = parse_args()
     dev = args.device if torch.cuda.is_available() else "cpu"
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    robot_name = args.robot or ckpt_robot_name(ck)
+    task_env = load_task_cfg(args.task).env if args.task else None
+    robot_name = args.robot or (task_env.robot if task_env is not None else ckpt_robot_name(ck))
+    terrain_cfg = task_env.terrain if task_env is not None else TerrainCfg(kind="plane")
+    sim_cfg = task_env.sim if task_env is not None else SimCfg()
+
     robot = get_robot(robot_name)
     kin = Kinematics(robot, dev)
     mdp = MDP(
@@ -367,9 +373,15 @@ def main() -> None:
     )
     pi, Hh = build_policy_from_ckpt(ck, robot, dev)
 
-    env = LocomotionSim(make_sim(), 1, robot, mdp, dev, eval_mode=True)
+    env = LocomotionSim(make_sim(sim_cfg), 1, robot, mdp, dev, terrain_cfg=terrain_cfg, eval_mode=True)
     env.set_command(0.0, 0.0, 0.0)
     env_ids = torch.zeros(1, dtype=torch.long, device=dev)
+    terrain_patch_idx = 0
+    terrain_origins = (
+        env.scene.terrain.terrain_origins.reshape(-1, 3)
+        if (env.scene.terrain is not None and env.scene.terrain.terrain_origins is not None)
+        else None
+    )
 
     vis_model = env.sim.mj_model
     vis_data = mujoco.MjData(vis_model)
@@ -406,9 +418,14 @@ def main() -> None:
                 t0 = time.perf_counter()
                 changed, reset_req = teleop.update(keys.snapshot(), keys.code_to_name)
                 if reset_req:
+                    if terrain_origins is not None:
+                        terrain_patch_idx = (terrain_patch_idx + 1) % len(terrain_origins)
+                        env.scene.env_origins[0].copy_(terrain_origins[terrain_patch_idx])
+                        print(f"[reset] Switched to terrain patch {terrain_patch_idx + 1}/{len(terrain_origins)}", flush=True)
+                    else:
+                        print("[reset] Robot reset to standing pose", flush=True)
                     env.reset(env_ids)
                     hist = None
-                    print("[reset] Robot reset to standing pose", flush=True)
                 teleop.step(CONTROL_DT)
                 vx, vy, wz = teleop.command()
                 if changed:

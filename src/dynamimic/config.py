@@ -44,6 +44,30 @@ class SimCfg:
 
 
 @dataclass
+class TerrainCfg:
+    """Terrain geometry, procedural rough-terrain recipe, curriculum, and GPU heightfield settings."""
+
+    kind: str = "plane"  # "plane" or "rough"
+    num_rows: int = 6  # difficulty levels when kind == "rough"
+    num_cols: int = 6  # terrain columns when kind == "rough"
+    patch_size: tuple[float, float] = (8.0, 8.0)
+    border_width: float = 10.0
+    curriculum: bool = True
+    max_init_level: int = 2
+    heightfield_res: float = 0.05  # GPU differentiable heightmap cell size (m)
+    # Sub-terrain proportions & difficulty-1.0 amplitudes (used when kind == "rough")
+    flat_prop: float = 0.15
+    rough_prop: float = 0.30
+    slope_prop: float = 0.25
+    wave_prop: float = 0.15
+    stairs_prop: float = 0.15
+    rough_noise_range: tuple[float, float] = (0.01, 0.06)
+    slope_range: tuple[float, float] = (0.0, 0.22)  # ~12.4 deg max slope
+    wave_amplitude_range: tuple[float, float] = (0.01, 0.08)
+    step_height_range: tuple[float, float] = (0.01, 0.05)  # 1-5 cm small steps for blind rough
+
+
+@dataclass
 class ObservationCfg:
     """Actor proprioceptive observation noise half-widths (uniform [-x, +x])."""
 
@@ -147,6 +171,7 @@ class EnvCfg:
 
     robot: str = "rp1"
     sim: SimCfg = field(default_factory=SimCfg)
+    terrain: TerrainCfg = field(default_factory=TerrainCfg)
     observations: ObservationCfg = field(default_factory=ObservationCfg)
     commands: CommandCfg = field(default_factory=CommandCfg)
     rewards: tyro.conf.Suppress[dict[str, RewardTermCfg]] = field(default_factory=dict)
@@ -272,6 +297,7 @@ class TrainCfg:
 
     def __post_init__(self) -> None:
         assert not (self.rl.resume and self.rl.init), "Specify at most one of rl.resume or rl.init"
+        assert self.env.terrain.kind in ("plane", "rough"), f"Unsupported terrain.kind: {self.env.terrain.kind}"
         assert self.rl.amp_dtype in ("none", "bf16"), f"Unsupported amp_dtype: {self.rl.amp_dtype}"
         assert self.rl.policy.ode_delta_bound >= 0, "ode_delta_bound must be >= 0"
         assert self.rl.policy.ode_action_margin >= 0, "ode_action_margin must be >= 0"

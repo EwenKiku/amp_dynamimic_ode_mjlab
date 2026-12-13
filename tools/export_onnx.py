@@ -21,7 +21,7 @@ import torch.nn as nn  # noqa: E402
 import yaml  # noqa: E402
 
 import dynamimic.networks as networks  # noqa: E402
-from dynamimic import build_policy_from_ckpt  # noqa: E402
+from dynamimic import build_policy_from_ckpt, ckpt_robot_name  # noqa: E402
 from dynamimic.mdp import obs_dim  # noqa: E402
 from dynamimic.networks import Policy  # noqa: E402
 from dynamimic.robot import RobotSpec, get_robot  # noqa: E402
@@ -73,8 +73,7 @@ def main() -> None:
     args = ap.parse_args()
 
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    a = ck["args"]
-    spec = get_robot(a.get("robot", "rp1"))
+    spec = get_robot(ckpt_robot_name(ck))
     pi, H = build_policy_from_ckpt(ck, spec, "cpu")
     networks.AMP_DTYPE = None
     J = spec.num_joints

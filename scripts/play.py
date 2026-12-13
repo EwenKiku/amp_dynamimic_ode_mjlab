@@ -24,7 +24,7 @@ for p in (os.path.join(ROOT, "ThirdParty", "mjlab", "src"), os.path.join(ROOT, "
 import mujoco  # noqa: E402
 import torch  # noqa: E402
 
-from dynamimic import DynaMimicRunner, build_policy_from_ckpt  # noqa: E402
+from dynamimic import DynaMimicRunner, ObservationCfg, build_policy_from_ckpt, ckpt_robot_name  # noqa: E402
 from dynamimic.dr import XiLayout  # noqa: E402
 from dynamimic.env import LocomotionSim, make_sim  # noqa: E402
 from dynamimic.kinematics import Kinematics  # noqa: E402
@@ -56,10 +56,13 @@ def play_locomotion(args: argparse.Namespace, ck: dict, robot_name: str) -> None
     dev = args.device
     robot = get_robot(robot_name)
     kin = Kinematics(robot, dev)
-    mdp = MDP(kin, robot, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
+    mdp = MDP(
+        kin, robot, torch.tensor(robot.default_joint_pos_list(), device=dev),
+        XiLayout(robot, dev).dim, ObservationCfg(enable_corruption=False),
+    )
     pi, Hh = build_policy_from_ckpt(ck, robot, dev)
 
-    env = LocomotionSim(make_sim(robot), 1, robot, mdp, dev, eval_mode=True)
+    env = LocomotionSim(make_sim(), 1, robot, mdp, dev, eval_mode=True)
     env.set_command(args.vx, args.vy, args.wz)
     env_ids = torch.zeros(1, dtype=torch.long, device=dev)
 
@@ -118,7 +121,7 @@ def play_locomotion(args: argparse.Namespace, ck: dict, robot_name: str) -> None
 def main() -> None:
     args = parse_args()
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    robot_name = args.robot or ck["args"].get("robot", "rp1")
+    robot_name = args.robot or ckpt_robot_name(ck)
 
     if args.eval:
         res = DynaMimicRunner.evaluate_checkpoint(

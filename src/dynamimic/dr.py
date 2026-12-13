@@ -1,17 +1,14 @@
 """Domain randomization and simulator context vector ``xi`` (seen by world model and critic, hidden from policy).
 
-Defaults match the paper's G1 setup (friction, joint encoder offsets, torso CoM shift, optional wrist
-payload). Additional terms (``com_mass_range``, ``link_mass_range``, ``pd_gain_scale``,
-``armature_range``, ``damping_range``, ``solref_geoms``, ``push_interval_s`` / ``push_velocity``)
-can be enabled in ``RobotSpec.dr``; model-field DR is applied once per env across all parallel worlds
-at startup so CUDA-graph collection remains 100% intact.
+Model-field DR (friction, CoM shift/mass, link mass, PD gains, armature, damping, wrist payload)
+is configured via ``EventsCfg.startup`` (``StartupDRCfg``) in each task's ``env_cfg.py`` and applied
+once per env at startup so CUDA-graph collection remains 100% intact.
 """
 
 from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import mujoco
@@ -20,66 +17,17 @@ from mjlab.envs.mdp import dr
 from mjlab.managers.event_manager import RecomputeLevel
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 
+from .config import StartupDRCfg
+
 if TYPE_CHECKING:
     from .robot import RobotSpec
-
-
-@dataclass(frozen=True)
-class DomainRandCfg:
-    friction_range: tuple[float, float] = (0.3, 1.2)
-    """Contact friction, sampled once per env."""
-    friction_geoms: str | None = None
-    """Regex of robot geoms that receive randomized friction (None: all robot geoms)."""
-    joint_offset: dict[str, float] = field(default_factory=lambda: {".*": 0.01})
-    """Joint regex -> half-range (rad) of per-episode encoder zero offset."""
-    com_mass_range: tuple[float, float] | None = None
-    """None: shift ``com_body`` CoM only. Otherwise scale ``com_body`` mass & inertia in this range
-    and shift its CoM in ``RobotSpec.com_range`` via pseudo-inertia."""
-    link_mass_range: tuple[float, float] | None = None
-    """Per-link mass & inertia scale (pseudo-inertia), excluding ``com_body`` and ``link_mass_exclude``."""
-    link_mass_exclude: tuple[str, ...] = ()
-    """Regexes of bodies excluded from ``link_mass_range`` (``com_body`` is always excluded)."""
-    solref_geoms: str | None = None
-    solref_timeconst: tuple[float, float] = (0.02, 0.02)
-    solref_dampratio: tuple[float, float] = (1.0, 1.0)
-    """Contact solref (timeconst, dampratio) shared across geoms matching ``solref_geoms``."""
-    pd_gain_scale: tuple[tuple[tuple[int, ...] | str, tuple[float, float], tuple[float, float]], ...] = ()
-    """Sequence of ``(actuator_ids_or_joint_regex, kp_scale_range, kd_scale_range)`` per joint."""
-    armature_range: tuple[float, float] | None = None
-    damping_range: tuple[float, float] | None = None
-    """Per-joint scale of rotor armature / passive joint damping."""
-    push_interval_s: tuple[float, float] | None = None
-    push_velocity: tuple[float, ...] = (0.0,) * 6
-    """Root velocity kick (vx, vy, vz, wx, wy, wz half-ranges) every ``push_interval_s``."""
-    wrist_payload: float = 0.0
-    payload_p0: float = 0.25
-    """Point mass (kg) added at each wrist link's CoM: zero with prob ``payload_p0``, else U(0, wrist_payload)."""
-    act_lag: tuple[int, int] = (0, 0)
-    """Min/max actuator command delay in 5 ms physics substeps (``(0, 0)`` disables lag)."""
-    reset_pos: tuple[float, float, float] = (0.05, 0.05, 0.01)
-    reset_rot: tuple[float, float, float] = (0.1, 0.1, 0.2)
-    reset_lin_vel: tuple[float, float, float] = (0.5, 0.5, 0.2)
-    reset_ang_vel: tuple[float, float, float] = (0.52, 0.52, 0.78)
-    reset_joint_pos: float = 0.1
-    reset_joint_vel: float = 0.0
-
-
-def _match(patterns: dict[str, float], names, default: float = 0.0) -> list[float]:
-    out = []
-    for n in names:
-        val = default
-        for pat, v in patterns.items():
-            if re.fullmatch(pat, n):
-                val = v
-        out.append(val)
-    return out
 
 
 class XiLayout:
     """Slices of ``xi`` and its affine normalization (center, half-range)."""
 
-    def __init__(self, robot: RobotSpec, device: str):
-        c = robot.dr
+    def __init__(self, robot: RobotSpec, device: str, dr_cfg: StartupDRCfg = StartupDRCfg()):
+        c = dr_cfg
         J = robot.num_joints
         self.slices: dict[str, slice] = {}
         centers, scales = [], []
@@ -91,7 +39,7 @@ class XiLayout:
 
         lo, hi = c.friction_range
         add("friction", [(lo + hi) / 2], [max((hi - lo) / 2, 1e-6)])
-        add("joint_offset", [0.0] * J, [max(h, 1e-6) for h in _match(c.joint_offset, robot.joint_names)])
+        add("joint_offset", [0.0] * J, [max(c.joint_offset_range, 1e-6)] * J)
         add("com", [0.0] * 3, [0.05] * 3)
         if c.com_mass_range is not None:
             add("com_mass", [sum(c.com_mass_range) / 2], [max((c.com_mass_range[1] - c.com_mass_range[0]) / 2, 1e-6)])
@@ -111,16 +59,7 @@ class XiLayout:
             )
         if c.wrist_payload > 0:
             add("payload", [c.wrist_payload / 2] * 2, [c.wrist_payload / 2] * 2)
-        if c.solref_geoms is not None:
-            add(
-                "solref",
-                [sum(c.solref_timeconst) / 2, sum(c.solref_dampratio) / 2],
-                [
-                    max((c.solref_timeconst[1] - c.solref_timeconst[0]) / 2, 1e-6),
-                    max((c.solref_dampratio[1] - c.solref_dampratio[0]) / 2, 1e-6),
-                ],
-            )
-        if c.pd_gain_scale:
+        if c.pd_kp_range is not None or c.pd_kd_range is not None:
             add("kp", [1.0] * J, [0.2] * J)
             add("kd", [1.0] * J, [0.5] * J)
         if c.armature_range is not None:
@@ -150,13 +89,20 @@ class XiLayout:
 class DomainRandomizer:
     """Applies per-env startup DR (physics/model fields) and per-episode masked joint encoder offsets."""
 
-    def __init__(self, robot: RobotSpec, layout: XiLayout, env, eval_mode: bool):
-        self.cfg, self.spec, self.layout, self.env = robot.dr, robot, layout, env
+    def __init__(
+        self,
+        robot: RobotSpec,
+        layout: XiLayout,
+        env,
+        eval_mode: bool,
+        dr_cfg: StartupDRCfg = StartupDRCfg(),
+    ):
+        self.cfg, self.spec, self.layout, self.env = dr_cfg, robot, layout, env
         self.eval_mode = eval_mode
         c, sim, ent, dev = self.cfg, env.sim, env.robot, env.device
         self.J = robot.num_joints
         self.com_body_id = ent.indexing.body_ids[ent.find_bodies(robot.com_body)[0][0]]
-        self.joint_offset_half = torch.tensor(_match(c.joint_offset, robot.joint_names), device=dev)
+        self.joint_offset_half = float(c.joint_offset_range)
         geom_names = ent.geom_names
         self.friction_geoms = (
             ent.indexing.geom_ids
@@ -174,17 +120,12 @@ class DomainRandomizer:
         for tid in terrain_ids:
             g_mask |= g_bid == tid
         self.ground_geoms = torch.nonzero(g_mask).flatten()
-
-        if c.solref_geoms is not None:
-            self.solref_geoms = ent.indexing.geom_ids[
-                [i for i, n in enumerate(geom_names) if re.fullmatch(c.solref_geoms, n)]
-            ]
         self.dof_ids = ent.indexing.joint_v_adr
 
         # Resolve mjlab dr terms (applied once per env at startup so CUDA-graph collection stays enabled)
         self._terms: list[tuple] = []
         if c.com_mass_range is not None:
-            t1, t2, t3 = robot.com_range
+            t1, t2, t3 = c.com_shift_range
             cfg = SceneEntityCfg("robot", body_names=(robot.com_body,))
             alpha = (math.log(c.com_mass_range[0]) / 2, math.log(c.com_mass_range[1]) / 2)
             self._terms.append((dr.pseudo_inertia, cfg, dict(alpha_range=alpha, t1_range=t1, t2_range=t2, t3_range=t3)))
@@ -193,17 +134,10 @@ class DomainRandomizer:
             alpha = (math.log(c.link_mass_range[0]) / 2, math.log(c.link_mass_range[1]) / 2)
             self._terms.append((dr.pseudo_inertia, cfg, dict(alpha_range=alpha)))
             self.link_body_ids = ent.indexing.body_ids[[ent.body_names.index(b) for b in layout.link_bodies]]
-        for selector, kp_r, kd_r in c.pd_gain_scale:
-            if isinstance(selector, str):
-                # Select actuators whose target joints match the regex
-                matched = [
-                    idx
-                    for idx, act in enumerate(ent.actuators)
-                    if any(re.fullmatch(selector, ent.joint_names[j]) for j in act.target_ids.tolist())
-                ]
-                cfg = SceneEntityCfg("robot", actuator_ids=matched)
-            else:
-                cfg = SceneEntityCfg("robot", actuator_ids=list(selector))
+        if c.pd_kp_range is not None or c.pd_kd_range is not None:
+            kp_r = c.pd_kp_range or (1.0, 1.0)
+            kd_r = c.pd_kd_range or (1.0, 1.0)
+            cfg = SceneEntityCfg("robot", actuator_ids=list(range(len(ent.actuators))))
             self._terms.append((dr.pd_gains, cfg, dict(kp_range=kp_r, kd_range=kd_r, operation="scale")))
         if c.armature_range is not None:
             cfg = SceneEntityCfg("robot", joint_names=(".*",))
@@ -220,8 +154,6 @@ class DomainRandomizer:
             assert len(wn) == 2, f"wrist_payload requires 2 robot.wrist_bodies (left, right), got {wn}"
             self.wrist_body_ids = ent.indexing.body_ids[[ent.body_names.index(n) for n in wn]]
             fields.add("body_mass")
-        if c.solref_geoms is not None:
-            fields.add("geom_solref")
         for func, cfg, _ in self._terms:
             cfg.resolve(env.scene)
             fields.update(func.model_fields)
@@ -244,21 +176,12 @@ class DomainRandomizer:
         for name in ("com_mass", "link_mass", "kp", "kd", "armature", "damping"):
             if name in L.slices:
                 xi[:, L.slices[name]] = 1.0
-        if "solref" in L.slices:
-            xi[:, L.slices["solref"]] = sim.get_default_field("geom_solref")[self.solref_geoms[0]]
 
         if not self.eval_mode:
             if c.com_mass_range is None:
-                com = torch.stack([torch.empty(N, device=dev).uniform_(lo, hi) for lo, hi in self.spec.com_range], -1)
+                com = torch.stack([torch.empty(N, device=dev).uniform_(lo, hi) for lo, hi in c.com_shift_range], -1)
                 xi[:, L.slices["com"]] = com
                 sim.model.body_ipos[:, self.com_body_id] = sim.get_default_field("body_ipos")[self.com_body_id] + com
-
-            if c.solref_geoms is not None:
-                tc = torch.empty(N, 1, device=dev).uniform_(*c.solref_timeconst)
-                dr_ = torch.empty(N, 1, device=dev).uniform_(*c.solref_dampratio)
-                sim.model.geom_solref[:, self.solref_geoms, 0] = tc
-                sim.model.geom_solref[:, self.solref_geoms, 1] = dr_
-                xi[:, L.slices["solref"]] = torch.cat((tc, dr_), -1)
 
             for func, cfg, params in self._terms:
                 func(env, all_ids, asset_cfg=cfg, **params)
@@ -271,7 +194,7 @@ class DomainRandomizer:
             if c.link_mass_range is not None:
                 b = self.link_body_ids
                 xi[:, L.slices["link_mass"]] = sim.model.body_mass[:, b] / sim.get_default_field("body_mass")[b]
-            if c.pd_gain_scale:
+            if c.pd_kp_range is not None or c.pd_kd_range is not None:
                 kp = torch.ones(N, self.J, device=dev)
                 kd = torch.ones(N, self.J, device=dev)
                 def_gain = sim.get_default_field("actuator_gainprm")
@@ -302,7 +225,6 @@ class DomainRandomizer:
                 kg = torch.rand(N, 2, device=dev) * c.wrist_payload * (torch.rand(N, 1, device=dev) >= c.payload_p0)
                 xi[:, L.slices["payload"]] = kg
                 b = self.wrist_body_ids
-                # Add on top of current body_mass (preserves any link_mass scaling!)
                 sim.model.body_mass[:, b] = sim.model.body_mass[:, b] + kg
 
             if self.recompute > RecomputeLevel.none:

@@ -1,4 +1,8 @@
-"""Robot description shared by the motion library, FK, MDP, and mjlab simulator."""
+"""Pure robot hardware & kinematic description shared by FK, MDP, and mjlab simulator.
+
+Task-specific settings (motion datasets, domain randomization, observation noise, rewards,
+and solver limits) live in ``src/tasks/<task>/config/<robot>/env_cfg.py`` — never here.
+"""
 
 from __future__ import annotations
 
@@ -6,66 +10,50 @@ import importlib
 import os
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable
 
 import numpy as np
 from mjlab.entity import EntityCfg
-
-from .dr import DomainRandCfg
 
 # (root position (T,3), root quaternion wxyz (T,4), joint positions (T,J) in joint_names order, fps)
 MotionArrays = tuple[np.ndarray, np.ndarray, np.ndarray, float]
 
 
 @dataclass(frozen=True)
-class SensingCfg:
-    """Uniform observation-noise half-widths (SuperMimic Table A.1)."""
-
-    noise_joint_pos: float = 0.01
-    noise_joint_vel: float = 0.5
-    noise_ang_vel: float = 0.2
-    noise_gravity: float = 0.05
-    noise_ref_ori: float = 0.05
-
-
-@dataclass(frozen=True)
 class RobotSpec:
+    """Pure robot hardware, articulation, and kinematic topology specification."""
+
     name: str
     mjcf_path: str
     joint_names: tuple[str, ...]
     tracked_bodies: tuple[str, ...]
-    default_joint_pos: dict[str, float]
+    default_joint_pos: dict[str, float]  # first-match-wins (matching mjlab InitialStateCfg)
     action_scale: dict[str, float]
     com_body: str
-    com_range: tuple[tuple[float, float], tuple[float, float], tuple[float, float]]
     robot_cfg: Callable[[], EntityCfg]
-    motion_dir: str
-    motion_glob: str
     load_motion: Callable[[str], MotionArrays]
-    dr: DomainRandCfg = field(default_factory=DomainRandCfg)
-    sensing: SensingCfg = field(default_factory=SensingCfg)
-    njmax: int = 500
-    nconmax: int = 128
-    foot_bodies: tuple[str, ...] = () # 如 ("left_ankle_roll_link", "right_ankle_roll_link")
-    wrist_bodies: tuple[str, ...] = ()  # ordered (left_wrist, right_wrist)
-    key_bodies: tuple[str, ...] = ()  # AMP discriminator key bodies (defaults to foot + wrist)
+    motion_glob: str = "*.pkl"
+    foot_bodies: tuple[str, ...] = ()
+    wrist_bodies: tuple[str, ...] = ()
+    key_bodies: tuple[str, ...] = ()
     init_height: float = 0.78
-    mirror_lr: tuple[str, str] = ("left_", "right_") # 左右对称命名的互换标记，如 ("L_", "R_")
+    mirror_lr: tuple[str, str] = ("left_", "right_")
     mirror_sign: tuple[float, ...] | None = None
-    motion_weights: dict[str, float] | None = None
 
     @property
     def num_joints(self) -> int:
         return len(self.joint_names)
 
     def default_joint_pos_list(self) -> list[float]:
+        """Resolve per-joint default positions using first-match-wins regex order (same as mjlab)."""
         out = []
         for name in self.joint_names:
             val = 0.0
             for pat, v in self.default_joint_pos.items():
                 if re.fullmatch(pat, name):
                     val = v
+                    break
             out.append(val)
         return out
 

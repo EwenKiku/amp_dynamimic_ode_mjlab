@@ -18,6 +18,7 @@ from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 from mjlab.utils.lab_api.math import quat_apply_inverse
 
+from .config import CommandCfg, EventsCfg, SimCfg
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state, is_standing_cmd
 from .motion import CONTROL_DT
@@ -59,17 +60,6 @@ EntityData.clear_state, Simulation.reset = _clear_state, _sim_reset
 DECIMATION = 4  # 4 x 5 ms physics substeps per 50 Hz control step
 PHYSICS_DT = CONTROL_DT / DECIMATION
 _CONTACT_CONSTRAINT_BIT = int(_MjwContactType.CONSTRAINT)
-
-
-@dataclass
-class CommandCfg:
-    lin_vel_x: tuple[float, float] = (-0.6, 2.5)
-    lin_vel_y: tuple[float, float] = (-0.6, 0.6)
-    ang_vel_z: tuple[float, float] = (-1.5, 1.5)
-    rel_standing_envs: float = 0.2
-    resampling_time_range: tuple[float, float] = (3.0, 5.0)
-    standing_threshold: float = 0.05
-    transition_s: float = 0.4
 
 
 @wp.kernel(enable_backward=False)
@@ -145,10 +135,10 @@ def make_scene_cfg(robot: RobotSpec, num_envs: int, support_bodies: tuple[str, .
     )
 
 
-def make_sim(robot: RobotSpec) -> SimulationCfg:
+def make_sim(sim_cfg: SimCfg = SimCfg()) -> SimulationCfg:
     return SimulationCfg(
-        njmax=robot.njmax,
-        nconmax=robot.nconmax,
+        njmax=sim_cfg.njmax,
+        nconmax=sim_cfg.nconmax,
         mujoco=MujocoCfg(
             timestep=PHYSICS_DT,
             integrator="implicitfast",
@@ -175,6 +165,7 @@ class LocomotionSim:
         *,
         amp_data=None,
         cmd_cfg: CommandCfg = CommandCfg(),
+        events_cfg: EventsCfg = EventsCfg(),
         gamma: float = 0.99,
         eval_mode: bool = False,
         max_episode_steps: int = 1000,
@@ -231,6 +222,7 @@ class LocomotionSim:
         self.spec, self.mdp, self.gamma = robot, mdp, gamma
         self.amp_data = amp_data
         self.cmd_cfg = cmd_cfg
+        self.events_cfg = events_cfg
         self.eval_mode = eval_mode
         self.randomize = not eval_mode
         self.max_episode_steps = 10**9 if eval_mode else max_episode_steps
@@ -241,10 +233,10 @@ class LocomotionSim:
 
         self.default_q = self.robot.data.default_joint_pos[0].clone()
         self.alpha = torch.tensor(robot.action_scale_list(), device=dev)
-        self.layout = XiLayout(robot, dev)
+        self.layout = XiLayout(robot, dev, events_cfg.startup)
         assert self.layout.dim == mdp.xi_dim, (self.layout.dim, mdp.xi_dim)
         self.xi = torch.zeros(self.N, self.layout.dim, device=dev)
-        self.randomizer = DomainRandomizer(robot, self.layout, self, eval_mode=eval_mode)
+        self.randomizer = DomainRandomizer(robot, self.layout, self, eval_mode=eval_mode, dr_cfg=events_cfg.startup)
         self.randomizer.startup(self.xi)
 
         # Episode & command state
@@ -258,11 +250,10 @@ class LocomotionSim:
         self.prev_target = torch.zeros(self.N, self.J, device=dev)
         self.ep_disc_ret = torch.zeros(self.N, device=dev)
         self.ep_ret = torch.zeros(self.N, device=dev)
-        self.push_enabled = robot.dr.push_interval_s is not None and self.randomize
+        self.push_enabled = events_cfg.push.enabled and self.randomize
         self.push_timer = torch.zeros(self.N, device=dev)
         if self.push_enabled:
-            assert robot.dr.push_interval_s is not None
-            self.push_timer.uniform_(*robot.dr.push_interval_s)
+            self.push_timer.uniform_(*events_cfg.push.interval_s)
 
         self.done_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
         self.failed_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
@@ -306,7 +297,7 @@ class LocomotionSim:
 
     def _sample_init_states(self, n: int, standing: torch.Tensor):
         dev = self.device
-        c = self.spec.dr
+        rc = self.events_cfg.reset
         p, R, v, w, q, qd = self._default_init_state(n)
         if self.rsi_prob > 0.0 and self.amp_data is not None:
             rp, rR, rv, rw, rq, rqd = self.amp_data.sample_reset_states(n)
@@ -324,13 +315,13 @@ class LocomotionSim:
 
         if self.reset_noise:
             u = lambda half: torch.stack([torch.empty(n, device=dev).uniform_(-h, h) for h in half], -1)  # noqa: E731
-            p = p + u(c.reset_pos)
-            R = so3_exp(u(c.reset_rot)) @ R
-            v = v + u(c.reset_lin_vel)
-            w = w + u(c.reset_ang_vel)
-            q = q + torch.empty_like(q).uniform_(-c.reset_joint_pos, c.reset_joint_pos)
-            if c.reset_joint_vel > 0:
-                qd = qd + torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel)
+            p = p + u(rc.pos)
+            R = so3_exp(u(rc.rot)) @ R
+            v = v + u(rc.lin_vel)
+            w = w + u(rc.ang_vel)
+            q = q + torch.empty_like(q).uniform_(-rc.joint_pos, rc.joint_pos)
+            if rc.joint_vel > 0:
+                qd = qd + torch.empty_like(qd).uniform_(-rc.joint_vel, rc.joint_vel)
         q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
         return p, R, v, w, q, qd
 
@@ -375,13 +366,13 @@ class LocomotionSim:
         self.a_prev.index_fill_(0, env_ids, 0.0)
         self.ep_disc_ret.index_fill_(0, env_ids, 0.0)
         self.ep_ret.index_fill_(0, env_ids, 0.0)
-        if self.push_enabled and self.spec.dr.push_interval_s is not None:
-            self.push_timer[env_ids] = torch.empty(n, device=dev).uniform_(*self.spec.dr.push_interval_s)
+        if self.push_enabled:
+            self.push_timer[env_ids] = torch.empty(n, device=dev).uniform_(*self.events_cfg.push.interval_s)
         self.randomizer.reset(self.xi, env_ids)
 
     def reset_masked(self, mask: torch.Tensor) -> None:
         """Fixed-size masked reset of all worlds where ``mask`` is True (CUDA-graph capturable)."""
-        N, dev, c = self.N, self.device, self.spec.dr
+        N, dev = self.N, self.device
         d, d1 = mask, mask.unsqueeze(-1)
         new_cmd, new_timer = self._sample_commands(N)
         if not self.freeze_commands:
@@ -425,8 +416,8 @@ class LocomotionSim:
         self.a_prev.masked_fill_(d1, 0.0)
         self.ep_disc_ret.masked_fill_(d, 0.0)
         self.ep_ret.masked_fill_(d, 0.0)
-        if self.push_enabled and c.push_interval_s is not None:
-            new_t = torch.empty(N, device=dev).uniform_(*c.push_interval_s)
+        if self.push_enabled:
+            new_t = torch.empty(N, device=dev).uniform_(*self.events_cfg.push.interval_s)
             self.push_timer.copy_(torch.where(d, new_t, self.push_timer))
         self.randomizer.reset_masked(self.xi, d)
 
@@ -449,18 +440,17 @@ class LocomotionSim:
 
     def _push_masked(self, done: torch.Tensor) -> torch.Tensor:
         """CUDA-graph-safe root velocity kicks at random intervals (applied after s1 is recorded)."""
-        c = self.spec.dr
-        assert c.push_interval_s is not None
+        pc = self.events_cfg.push
         self.push_timer.sub_(CONTROL_DT)
         due = (self.push_timer <= 0.0) & ~done
-        kick = torch.stack([torch.empty(self.N, device=self.device).uniform_(-h, h) for h in c.push_velocity], -1)
+        kick = torch.stack([torch.empty(self.N, device=self.device).uniform_(-h, h) for h in pc.velocity], -1)
         idx = self.robot.indexing
         root_quat = self.sim.data.qpos[:, idx.free_joint_q_adr][:, 3:7]
         va = idx.free_joint_v_adr
         dv = torch.cat((kick[:, :3], quat_apply_inverse(root_quat, kick[:, 3:6])), -1)
         qvel = self.sim.data.qvel
         qvel[:, va] = torch.where(due.unsqueeze(-1), qvel[:, va] + dv, qvel[:, va])
-        new_t = torch.empty(self.N, device=self.device).uniform_(*c.push_interval_s)
+        new_t = torch.empty(self.N, device=self.device).uniform_(*pc.interval_s)
         self.push_timer.copy_(torch.where(due, new_t, self.push_timer))
         return due
 

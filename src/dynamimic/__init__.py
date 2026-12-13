@@ -1,22 +1,55 @@
-"""DynaMimic + Differentiable AMP humanoid locomotion on ThirdParty/mjlab.
-
-Physics-informed differentiable world model (contact wrench prediction + analytical
-Lagrangian forward dynamics), ODE action-dynamics policy head, differentiable LSGAN AMP
-style prior, value-gradient consistency, and CUDA-graph acceleration.
-"""
+"""DynaMimic + Differentiable AMP humanoid locomotion on ThirdParty/mjlab."""
 
 from __future__ import annotations
 
 import os
 import sys
 
-# Prioritize the repository root (for assets/) and bundled ThirdParty/mjlab before any other install.
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _MJLAB_SRC = os.path.join(_REPO_ROOT, "ThirdParty", "mjlab", "src")
-for _p in (_REPO_ROOT, _MJLAB_SRC):
-    if os.path.isdir(_p) and _p not in sys.path:
-        sys.path.insert(0, _p)
+if os.path.isdir(_MJLAB_SRC) and _MJLAB_SRC not in sys.path:
+    sys.path.insert(0, _MJLAB_SRC)
+if _REPO_ROOT not in sys.path:
+    sys.path.append(_REPO_ROOT)
 
-from .runner import DynaMimicRunner, TrainCfg, build_policy_from_ckpt  # noqa: E402
+from .config import (  # noqa: E402
+    AMPCfg,
+    CommandCfg,
+    EnvCfg,
+    EventsCfg,
+    ObservationCfg,
+    OptimCfg,
+    PolicyCfg,
+    PushEventCfg,
+    ResetNoiseCfg,
+    RewardTermCfg,
+    RlCfg,
+    SimCfg,
+    StartupDRCfg,
+    TerminationTermCfg,
+    TrainCfg,
+    WorldModelCfg,
+)
+from .runner import DynaMimicRunner, build_policy_from_ckpt, ckpt_robot_name  # noqa: E402
 
-__all__ = ["DynaMimicRunner", "TrainCfg", "build_policy_from_ckpt"]
+__all__ = [
+    "AMPCfg",
+    "CommandCfg",
+    "DynaMimicRunner",
+    "EnvCfg",
+    "EventsCfg",
+    "ObservationCfg",
+    "OptimCfg",
+    "PolicyCfg",
+    "PushEventCfg",
+    "ResetNoiseCfg",
+    "RewardTermCfg",
+    "RlCfg",
+    "SimCfg",
+    "StartupDRCfg",
+    "TerminationTermCfg",
+    "TrainCfg",
+    "WorldModelCfg",
+    "build_policy_from_ckpt",
+    "ckpt_robot_name",
+]

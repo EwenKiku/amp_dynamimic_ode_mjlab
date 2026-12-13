@@ -1,4 +1,10 @@
-"""Self-contained RoboParty RP1 (24 DoF) robot spec for DynaMimic AMP locomotion."""
+"""RoboParty RP1 (24 DoF) pure hardware, actuator, and kinematic specification.
+
+Contains only robot-intrinsic physical constants (MJCF, PD actuators, collision geoms,
+default standing pose, joint/body topology, and sagittal mirror signs).
+All task/training parameters (motion weights, commands, rewards, DR, obs noise) live in
+``src/tasks/amp/config/rp1/env_cfg.py``.
+"""
 
 from __future__ import annotations
 
@@ -9,14 +15,11 @@ from mjlab.actuator import BuiltinPositionActuatorCfg
 from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
 from mjlab.utils.spec_config import CollisionCfg
 
-from dynamimic.dr import DomainRandCfg
 from dynamimic.motion import make_pkl_loader
 from dynamimic.robot import RobotSpec
 
 RP1_DIR = Path(__file__).resolve().parent
-ASSETS_DIR = RP1_DIR.parent
 RP1_XML = RP1_DIR / "mjcf" / "robot_24dof.xml"
-MOTION_DIR = ASSETS_DIR / "motions" / "amp_rp1"
 assert RP1_XML.exists(), f"Missing RP1 MJCF: {RP1_XML}"
 
 RP1_FOOT_GEOM_EXPR = r"^(left|right)_foot_.*_collision$"
@@ -75,24 +78,8 @@ RP1_ACTUATORS = (
     ),
 )
 
+# First-match-wins regex order (catch-all ".*" last), shared by mjlab InitialStateCfg and RobotSpec.
 RP1_DEFAULT_JOINT_POS: dict[str, float] = {
-    ".*": 0.0,
-    "left_hip_pitch_joint": -0.1,
-    "left_knee_joint": -0.3,
-    "left_ankle_pitch_joint": -0.2,
-    "left_shoulder_pitch_joint": 0.2,
-    "left_shoulder_roll_joint": 0.2,
-    "left_elbow_joint": -1.2,
-    "right_hip_pitch_joint": 0.1,
-    "right_knee_joint": 0.3,
-    "right_ankle_pitch_joint": -0.2,
-    "right_shoulder_pitch_joint": -0.2,
-    "right_shoulder_roll_joint": -0.2,
-    "right_elbow_joint": 1.2,
-}
-
-# mjlab InitialStateCfg resolves patterns first-match-wins (catch-all last)
-_MJLAB_DEFAULT_JOINT_POS: dict[str, float] = {
     "left_hip_pitch_joint": -0.1,
     "left_knee_joint": -0.3,
     "left_ankle_pitch_joint": -0.2,
@@ -110,7 +97,7 @@ _MJLAB_DEFAULT_JOINT_POS: dict[str, float] = {
 
 RP1_INIT_STATE = EntityCfg.InitialStateCfg(
     pos=(0.0, 0.0, 0.78),
-    joint_pos=dict(_MJLAB_DEFAULT_JOINT_POS),
+    joint_pos=dict(RP1_DEFAULT_JOINT_POS),
     joint_vel={".*": 0.0},
 )
 
@@ -130,6 +117,7 @@ RP1_ARTICULATION = EntityArticulationInfoCfg(
 
 
 def get_rp1_robot_cfg() -> EntityCfg:
+    """Return a fresh RP1 mjlab EntityCfg."""
     return EntityCfg(
         init_state=RP1_INIT_STATE,
         collisions=(RP1_COLLISION,),
@@ -138,6 +126,7 @@ def get_rp1_robot_cfg() -> EntityCfg:
     )
 
 
+# Joint & body topology
 RP1_JOINT_NAMES: tuple[str, ...] = (
     "left_hip_pitch_joint",
     "left_hip_roll_joint",
@@ -165,7 +154,7 @@ RP1_JOINT_NAMES: tuple[str, ...] = (
     "right_wrist_joint",
 )
 
-# RP1 sagittal mirror signs: ankle_pitch keeps sign (+1), all other 22 joints negate (-1).
+# Sagittal mirror signs: ankle_pitch keeps sign (+1), all other 22 joints negate (-1).
 RP1_MIRROR_SIGN: tuple[float, ...] = tuple(
     1.0 if name.endswith("ankle_pitch_joint") else -1.0 for name in RP1_JOINT_NAMES
 )
@@ -193,35 +182,6 @@ RP1_TRACKED_BODIES: tuple[str, ...] = (
     "right_wrist_link",
 )
 
-RP1_MOTION_WEIGHTS: dict[str, float] = {
-    "idle_turn_000_R_long_002__A548": 1.0,
-    "idle_turn_000_R_long_002__A548_M": 1.0,
-    "idle_turn_045_R_long_002__A548": 1.0,
-    "idle_turn_045_R_long_002__A548_M": 1.0,
-    "jog_forward_loop_001__A026": 1.0,
-    "jog_forward_loop_003__A039": 1.0,
-    "jog_forward_start_003__A026": 1.0,
-    "walk_180_R_001__A327": 1.0,
-    "walk_180_R_001__A327_M": 1.0,
-    "walk_180_R_001__A333": 1.0,
-    "walk_180_R_001__A333_M": 1.0,
-    "walk_180_R_002__A347": 1.0,
-    "walk_180_R_002__A347_M": 1.0,
-    "walk_arc_cw_loop_001__A050": 1.0,
-    "walk_arc_cw_loop_001__A050_M": 1.0,
-    "walk_arc_cw_loop_001__A096": 1.0,
-    "walk_arc_cw_loop_001__A096_M": 1.0,
-    "walk_backward_stop_006__A022": 1.0,
-    "walk_ff_stop_225_001__A052": 1.0,
-    "walk_ff_stop_225_001__A052_M": 1.0,
-    "walk_sideway_045_loop_001__A035": 1.0,
-    "walk_sideway_045_loop_001__A035_M": 1.0,
-    "walk_sideway_045_start_002__A024": 1.0,
-    "walk_sideway_045_start_002__A024_M": 1.0,
-    "walk_sideway_135_loop_003__A023": 1.0,
-    "walk_sideway_135_loop_003__A023_M": 1.0,
-}
-
 SPEC = RobotSpec(
     name="rp1",
     mjcf_path=str(RP1_XML),
@@ -230,10 +190,7 @@ SPEC = RobotSpec(
     default_joint_pos=RP1_DEFAULT_JOINT_POS,
     action_scale=RP1_ACTION_SCALE,
     com_body="waist_yaw_link",
-    com_range=((-0.03, 0.03), (-0.03, 0.03), (-0.03, 0.03)),
     robot_cfg=get_rp1_robot_cfg,
-    motion_dir=str(MOTION_DIR),
-    motion_glob="*.pkl",
     load_motion=make_pkl_loader(RP1_JOINT_NAMES),
     foot_bodies=RP1_FOOT_BODIES,
     wrist_bodies=RP1_WRIST_BODIES,
@@ -241,25 +198,4 @@ SPEC = RobotSpec(
     init_height=0.78,
     mirror_lr=("left_", "right_"),
     mirror_sign=RP1_MIRROR_SIGN,
-    motion_weights=RP1_MOTION_WEIGHTS,
-    njmax=500,
-    nconmax=128,
-    dr=DomainRandCfg(
-        friction_range=(0.3, 1.2),
-        com_mass_range=(0.85, 1.15),
-        link_mass_range=(0.9, 1.1),
-        pd_gain_scale=((".*", (0.85, 1.15), (0.85, 1.15)),),
-        armature_range=(0.85, 1.15),
-        damping_range=(0.85, 1.15),
-        push_interval_s=(4.0, 8.0),
-        push_velocity=(0.5, 0.5, 0.1, 0.2, 0.2, 0.2),
-        wrist_payload=0.0,
-        act_lag=(0, 2),
-        reset_pos=(0.05, 0.05, 0.01),
-        reset_rot=(0.08, 0.08, 3.14159265),
-        reset_lin_vel=(0.3, 0.3, 0.1),
-        reset_ang_vel=(0.2, 0.2, 0.3),
-        reset_joint_pos=0.1,
-        reset_joint_vel=0.1,
-    ),
 )

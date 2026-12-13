@@ -48,7 +48,7 @@ import mujoco  # noqa: E402
 from mujoco import viewer as mj_viewer  # noqa: E402
 import torch  # noqa: E402
 
-from dynamimic import build_policy_from_ckpt  # noqa: E402
+from dynamimic import ObservationCfg, build_policy_from_ckpt, ckpt_robot_name  # noqa: E402
 from dynamimic.dr import XiLayout  # noqa: E402
 from dynamimic.env import LocomotionSim, make_sim  # noqa: E402
 from dynamimic.kinematics import Kinematics  # noqa: E402
@@ -358,13 +358,16 @@ def main() -> None:
     args = parse_args()
     dev = args.device if torch.cuda.is_available() else "cpu"
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    robot_name = args.robot or ck["args"].get("robot", "rp1")
+    robot_name = args.robot or ckpt_robot_name(ck)
     robot = get_robot(robot_name)
     kin = Kinematics(robot, dev)
-    mdp = MDP(kin, robot, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
+    mdp = MDP(
+        kin, robot, torch.tensor(robot.default_joint_pos_list(), device=dev),
+        XiLayout(robot, dev).dim, ObservationCfg(enable_corruption=False),
+    )
     pi, Hh = build_policy_from_ckpt(ck, robot, dev)
 
-    env = LocomotionSim(make_sim(robot), 1, robot, mdp, dev, eval_mode=True)
+    env = LocomotionSim(make_sim(), 1, robot, mdp, dev, eval_mode=True)
     env.set_command(0.0, 0.0, 0.0)
     env_ids = torch.zeros(1, dtype=torch.long, device=dev)
 

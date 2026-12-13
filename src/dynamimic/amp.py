@@ -115,6 +115,7 @@ class AMPMotionDataset:
         velocity_temperature: float = 0.5,
         uniform_ratio: float = 0.3,
         standing_threshold: float = 0.05,
+        motion_weights: dict[str, float] | None = None,
     ):
         self.device = device
         self.J = robot.num_joints
@@ -138,7 +139,7 @@ class AMPMotionDataset:
         files = sorted(glob.glob(os.path.join(motion_dir, robot.motion_glob)))
         assert files, f"No motion files matching {robot.motion_glob} in {motion_dir}"
 
-        weights_map = robot.motion_weights or {}
+        weights_map = motion_weights or {}
         ps, Rs, vs, ws, qs, qds = [], [], [], [], [], []
         disc_feats, frame_vels = [], []
         starts, lengths, durations, dts, weights, names = [], [], [], [], [], []
@@ -416,6 +417,29 @@ class AMPDiscriminator(nn.Module):
         elif grad_scale < 1.0:
             r_style = r_style.detach() + grad_scale * (r_style - r_style.detach())
         return r_style, score
+
+    def style_reward_seq(
+        self,
+        disc_seq: torch.Tensor,
+        win_idx: torch.Tensor,
+        dt: float = CONTROL_DT,
+        grad_scale: float = 1.0,
+        chunk_size: int = 8,
+    ) -> torch.Tensor:
+        """Compute strided-window style rewards ``(H, B)`` from ``disc_seq (disc_hist - 1 + H, B, D)``."""
+        if grad_scale > 0.0:
+            disc_win = disc_seq[win_idx].permute(0, 2, 1, 3)
+            return self.style_reward(disc_win, dt=dt, grad_scale=grad_scale)[0]
+        H = win_idx.shape[0]
+        chunks = [
+            self.style_reward(
+                disc_seq[win_idx[t0 : t0 + chunk_size]].permute(0, 2, 1, 3),
+                dt=dt,
+                grad_scale=0.0,
+            )[0]
+            for t0 in range(0, H, chunk_size)
+        ]
+        return torch.cat(chunks, dim=0)
 
     def compute_grad_penalty(self, demo_norm_flat: torch.Tensor, scale: float = 10.0) -> torch.Tensor:
         """R1 zero-centered gradient penalty on normalized demonstration trajectories."""

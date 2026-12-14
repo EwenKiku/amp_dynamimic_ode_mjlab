@@ -24,7 +24,15 @@ for p in (os.path.join(ROOT, "ThirdParty", "mjlab", "src"), os.path.join(ROOT, "
 import mujoco  # noqa: E402
 import torch  # noqa: E402
 
-from dynamimic import DynaMimicRunner, ObservationCfg, SimCfg, TerrainCfg, build_policy_from_ckpt, ckpt_robot_name  # noqa: E402
+from dynamimic import (  # noqa: E402
+    DynaMimicRunner,
+    ObservationCfg,
+    SimCfg,
+    TerrainCfg,
+    build_policy_from_ckpt,
+    ckpt_height_scan_cfg,
+    ckpt_robot_name,
+)
 from dynamimic.dr import XiLayout  # noqa: E402
 from dynamimic.env import LocomotionSim, make_sim  # noqa: E402
 from dynamimic.kinematics import Kinematics  # noqa: E402
@@ -66,7 +74,7 @@ def play_locomotion(
     kin = Kinematics(robot, dev)
     mdp = MDP(
         kin, robot, torch.tensor(robot.default_joint_pos_list(), device=dev),
-        XiLayout(robot, dev).dim, ObservationCfg(enable_corruption=False),
+        XiLayout(robot, dev).dim, ObservationCfg(enable_corruption=False, height_scan=ckpt_height_scan_cfg(ck)),
     )
     pi, Hh = build_policy_from_ckpt(ck, robot, dev)
 
@@ -97,7 +105,7 @@ def play_locomotion(
             t0 = time.perf_counter()
             o = env.observe()
             hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
-            a = pi(hist)
+            a = pi(hist, scan=env.observe_scan())
             out = env.step_eval(a)
             ret += float(out["r"].item())
             steps += 1

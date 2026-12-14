@@ -371,6 +371,9 @@ class LocomotionSim:
         o = self.mdp.obs(self.state(), self.a_prev, self.xi, self.cmd)
         return self.mdp.add_noise(o) if self.randomize else o
 
+    def observe_scan(self) -> torch.Tensor | None:
+        return self.mdp.height_scan(self.state(), noisy=self.randomize)
+
     def reset(self, env_ids: torch.Tensor) -> None:
         if len(env_ids) == 0:
             return

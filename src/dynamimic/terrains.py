@@ -17,7 +17,11 @@ import torch.nn.functional as F
 
 from mjlab.terrains import (
     BoxFlatTerrainCfg,
+    BoxInvertedPyramidStairsTerrainCfg,
+    BoxNarrowBeamsTerrainCfg,
     BoxPyramidStairsTerrainCfg,
+    BoxRandomGridTerrainCfg,
+    BoxSteppingStonesTerrainCfg,
     HfPyramidSlopedTerrainCfg,
     HfRandomUniformTerrainCfg,
     HfWaveTerrainCfg,
@@ -25,54 +29,39 @@ from mjlab.terrains import (
     TerrainGeneratorCfg,
 )
 
-from .config import TerrainCfg
+from .config import HeightScanCfg, TerrainCfg
+from .rotations import yaw_mat
+
+_SUB_TERRAIN_BUILDERS = {
+    "flat": lambda proportion, **p: BoxFlatTerrainCfg(proportion=proportion, **p),
+    "rough": lambda proportion, **p: HfRandomUniformTerrainCfg(proportion=proportion, **p),
+    "slope": lambda proportion, **p: HfPyramidSlopedTerrainCfg(proportion=proportion, **p),
+    "slope_inv": lambda proportion, **p: HfPyramidSlopedTerrainCfg(proportion=proportion, inverted=True, **p),
+    "wave": lambda proportion, **p: HfWaveTerrainCfg(proportion=proportion, **p),
+    "stairs_up": lambda proportion, **p: BoxPyramidStairsTerrainCfg(proportion=proportion, **p),
+    "stairs_down": lambda proportion, **p: BoxInvertedPyramidStairsTerrainCfg(proportion=proportion, **p),
+    "random_grid": lambda proportion, **p: BoxRandomGridTerrainCfg(proportion=proportion, **p),
+    "stepping_stones": lambda proportion, **p: BoxSteppingStonesTerrainCfg(proportion=proportion, **p),
+    "narrow_beams": lambda proportion, **p: BoxNarrowBeamsTerrainCfg(proportion=proportion, **p),
+}
 
 
 def build_terrain_entity_cfg(cfg: TerrainCfg) -> TerrainEntityCfg:
-    """Build a ``mjlab.terrains.TerrainEntityCfg`` from ``TerrainCfg``."""
+    """Build a ``mjlab.terrains.TerrainEntityCfg`` from declarative ``TerrainCfg.sub_terrains``."""
     if cfg.kind == "plane":
         return TerrainEntityCfg(terrain_type="plane")
 
     sub_terrains = {}
-    if cfg.flat_prop > 0:
-        sub_terrains["flat"] = BoxFlatTerrainCfg(proportion=cfg.flat_prop)
-    if cfg.rough_prop > 0:
-        sub_terrains["random_rough"] = HfRandomUniformTerrainCfg(
-            proportion=cfg.rough_prop,
-            noise_range=cfg.rough_noise_range,
-            noise_step=0.01,
-            border_width=0.25,
-        )
-    if cfg.slope_prop > 0:
-        sub_terrains["pyramid_slope"] = HfPyramidSlopedTerrainCfg(
-            proportion=cfg.slope_prop * 0.5,
-            slope_range=cfg.slope_range,
-            platform_width=2.0,
-            border_width=0.25,
-        )
-        sub_terrains["pyramid_slope_inv"] = HfPyramidSlopedTerrainCfg(
-            proportion=cfg.slope_prop * 0.5,
-            slope_range=cfg.slope_range,
-            platform_width=2.0,
-            border_width=0.25,
-            inverted=True,
-        )
-    if cfg.wave_prop > 0:
-        sub_terrains["wave"] = HfWaveTerrainCfg(
-            proportion=cfg.wave_prop,
-            amplitude_range=cfg.wave_amplitude_range,
-            num_waves=4,
-            border_width=0.25,
-        )
-    if cfg.stairs_prop > 0:
-        sub_terrains["pyramid_stairs"] = BoxPyramidStairsTerrainCfg(
-            proportion=cfg.stairs_prop,
-            step_height_range=cfg.step_height_range,
-            step_width=0.35,
-            platform_width=2.5,
-            border_width=0.5,
-        )
-    assert sub_terrains, "At least one sub-terrain proportion must be > 0 for terrain.kind='rough'"
+    for name, spec in cfg.sub_terrains.items():
+        if spec.proportion <= 0.0:
+            continue
+        if spec.kind not in _SUB_TERRAIN_BUILDERS:
+            raise ValueError(
+                f"Unknown sub-terrain kind {spec.kind!r} for {name!r}. "
+                f"Available: {sorted(_SUB_TERRAIN_BUILDERS)}"
+            )
+        sub_terrains[name] = _SUB_TERRAIN_BUILDERS[spec.kind](proportion=spec.proportion, **spec.params)
+    assert sub_terrains, "At least one sub-terrain with proportion > 0 is required when terrain.kind != 'plane'"
 
     gen_cfg = TerrainGeneratorCfg(
         size=cfg.patch_size,
@@ -88,6 +77,15 @@ def build_terrain_entity_cfg(cfg: TerrainCfg) -> TerrainEntityCfg:
         terrain_generator=gen_cfg,
         max_init_terrain_level=cfg.max_init_level if cfg.curriculum else None,
     )
+
+
+def make_scan_grid(cfg: HeightScanCfg, device: str) -> torch.Tensor:
+    """Build robot-heading-frame ``(Nx * Ny, 2)`` local height-scan sample offsets ``(x, y)``."""
+    nx, ny = cfg.grid_shape
+    xs = torch.linspace(cfg.size_x[0], cfg.size_x[1], nx, dtype=torch.float32, device=device)
+    ys = torch.linspace(cfg.size_y[0], cfg.size_y[1], ny, dtype=torch.float32, device=device)
+    gx, gy = torch.meshgrid(xs, ys, indexing="ij")
+    return torch.stack((gx.reshape(-1), gy.reshape(-1)), dim=-1)
 
 
 class HeightField:
@@ -236,3 +234,22 @@ class HeightField:
         sx = (self.query_height(xy + dx) - self.query_height(xy - dx)) / (2.0 * delta)
         sy = (self.query_height(xy + dy) - self.query_height(xy - dy)) / (2.0 * delta)
         return h, torch.stack((sx, sy), dim=-1)
+
+    def query_scan(
+        self,
+        p: torch.Tensor,
+        R: torch.Tensor,
+        offsets: torch.Tensor,
+        clip_range: tuple[float, float] = (-1.0, 1.0),
+    ) -> torch.Tensor:
+        """Differentiable robot-heading-frame local heightmap ``h(p + H @ offsets) - p_z``."""
+        H = yaw_mat(R)
+        hx = H[..., :2, 0]  # (..., 2)
+        hy = H[..., :2, 1]  # (..., 2)
+        xy = (
+            p[..., None, :2]
+            + offsets[:, 0:1] * hx[..., None, :]
+            + offsets[:, 1:2] * hy[..., None, :]
+        )
+        h = self.query_height(xy)
+        return (h - p[..., 2:3]).clamp(clip_range[0], clip_range[1])

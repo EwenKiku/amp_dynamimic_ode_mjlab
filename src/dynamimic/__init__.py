@@ -17,6 +17,7 @@ from .config import (  # noqa: E402
     CommandCfg,
     EnvCfg,
     EventsCfg,
+    HeightScanCfg,
     ObservationCfg,
     OptimCfg,
     PolicyCfg,
@@ -26,12 +27,13 @@ from .config import (  # noqa: E402
     RlCfg,
     SimCfg,
     StartupDRCfg,
+    SubTerrainSpec,
     TerrainCfg,
     TerminationTermCfg,
     TrainCfg,
     WorldModelCfg,
 )
-from .runner import DynaMimicRunner, build_policy_from_ckpt, ckpt_robot_name  # noqa: E402
+from .runner import DynaMimicRunner, build_policy_from_ckpt, ckpt_height_scan_cfg, ckpt_robot_name  # noqa: E402
 
 __all__ = [
     "AMPCfg",
@@ -39,6 +41,7 @@ __all__ = [
     "DynaMimicRunner",
     "EnvCfg",
     "EventsCfg",
+    "HeightScanCfg",
     "ObservationCfg",
     "OptimCfg",
     "PolicyCfg",
@@ -48,10 +51,12 @@ __all__ = [
     "RlCfg",
     "SimCfg",
     "StartupDRCfg",
+    "SubTerrainSpec",
     "TerrainCfg",
     "TerminationTermCfg",
     "TrainCfg",
     "WorldModelCfg",
     "build_policy_from_ckpt",
+    "ckpt_height_scan_cfg",
     "ckpt_robot_name",
 ]

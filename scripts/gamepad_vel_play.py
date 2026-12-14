@@ -48,7 +48,14 @@ import mujoco  # noqa: E402
 from mujoco import viewer as mj_viewer  # noqa: E402
 import torch  # noqa: E402
 
-from dynamimic import ObservationCfg, SimCfg, TerrainCfg, build_policy_from_ckpt, ckpt_robot_name  # noqa: E402
+from dynamimic import (  # noqa: E402
+    ObservationCfg,
+    SimCfg,
+    TerrainCfg,
+    build_policy_from_ckpt,
+    ckpt_height_scan_cfg,
+    ckpt_robot_name,
+)
 from dynamimic.dr import XiLayout  # noqa: E402
 from dynamimic.env import LocomotionSim, make_sim  # noqa: E402
 from dynamimic.kinematics import Kinematics  # noqa: E402
@@ -369,7 +376,7 @@ def main() -> None:
     kin = Kinematics(robot, dev)
     mdp = MDP(
         kin, robot, torch.tensor(robot.default_joint_pos_list(), device=dev),
-        XiLayout(robot, dev).dim, ObservationCfg(enable_corruption=False),
+        XiLayout(robot, dev).dim, ObservationCfg(enable_corruption=False, height_scan=ckpt_height_scan_cfg(ck)),
     )
     pi, Hh = build_policy_from_ckpt(ck, robot, dev)
 
@@ -438,7 +445,7 @@ def main() -> None:
                 env.set_command(vx, vy, wz)
                 o = env.observe()
                 hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
-                a = pi(hist)
+                a = pi(hist, scan=env.observe_scan())
                 out = env.step_eval(a)
                 if bool(out["term"].any()):
                     env.reset(env_ids)

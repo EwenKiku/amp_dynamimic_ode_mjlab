@@ -103,7 +103,7 @@ class DynaMimicWorldModel(nn.Module):
         self.use_prev_action = use_prev_action
         self.dt = dt
         self.heightfield = heightfield
-        link_feat_dim = 9 if heightfield is not None else 7
+        link_feat_dim = 11 if heightfield is not None else 7
         self.in_dim = inv_dim(self.num_j) + self.num_j * (2 if use_prev_action else 1) + xi_dim + self.num_support * link_feat_dim
         self.wrench_dim = 4 * self.num_support * 6
         self.res_dim = dyn.nv
@@ -130,9 +130,14 @@ class DynaMimicWorldModel(nn.Module):
             inv = invariant_features(S, ground_z=base_h)
             link_h, link_slope = self.heightfield.query_height_and_slope(link_p[..., :2])
             link_z_rel = link_p[..., 2:3] - link_h.unsqueeze(-1)
+            # Fore/aft (+8cm / -8cm along heading) ground clearance for stair edges & stepping stones
+            hx = yaw_mat(R)[..., :2, 0].unsqueeze(-2)  # (..., 1, 2)
+            xy_fb = torch.stack((link_p[..., :2] + 0.08 * hx, link_p[..., :2] - 0.08 * hx), dim=-2)
+            h_fb = self.heightfield.query_height(xy_fb)  # (..., |C|, 2)
+            link_z_fb = link_p[..., 2:3] - h_fb
             slope_3 = torch.cat((link_slope, torch.zeros_like(link_h).unsqueeze(-1)), dim=-1)
             link_slope_h = mv3(Ht.unsqueeze(-3), slope_3)[..., :2]
-            link_feat = torch.cat((link_z_rel, link_slope_h, link_rel_p, link_rel_v), -1).flatten(-2)
+            link_feat = torch.cat((link_z_rel, link_z_fb, link_slope_h, link_rel_p, link_rel_v), -1).flatten(-2)
         if self.use_prev_action:
             return torch.cat((inv, a, a_prev, xi_n, link_feat), -1)
         return torch.cat((inv, a, xi_n, link_feat), -1)
@@ -274,6 +279,53 @@ class XAttnEncoder(nn.Module):
         return self.ln_out(s).squeeze(1)
 
 
+class ScanEncoder(nn.Module):
+    """Encode flattened 2D local heightmap scans into a compact latent via MLP or lightweight 2D CNN."""
+
+    def __init__(
+        self,
+        scan_dim: int,
+        out_dim: int = 64,
+        hidden: tuple[int, ...] = (128,),
+        encoder_type: str = "mlp",
+        grid_shape: tuple[int, int] | None = None,
+    ):
+        super().__init__()
+        self.encoder_type = encoder_type
+        if encoder_type == "cnn":
+            assert grid_shape is not None and grid_shape[0] * grid_shape[1] == scan_dim, (
+                f"CNN ScanEncoder requires grid_shape matching scan_dim={scan_dim}, got {grid_shape}"
+            )
+            self.nx, self.ny = grid_shape
+            self.conv = nn.Sequential(
+                nn.Conv2d(1, 16, kernel_size=3, stride=2, padding=1),
+                nn.SiLU(),
+                nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
+                nn.SiLU(),
+                nn.Conv2d(32, 32, kernel_size=3, stride=2, padding=1),
+                nn.SiLU(),
+            )
+            with torch.no_grad():
+                c_out = self.conv(torch.zeros(1, 1, self.nx, self.ny)).numel()
+            self.proj = nn.Sequential(nn.Linear(c_out, out_dim), nn.LayerNorm(out_dim), nn.SiLU())
+            self.mlp_net = None
+        else:
+            self.conv = None
+            self.proj = None
+            self.mlp_net = mlp(scan_dim, list(hidden), out_dim, act=nn.SiLU, layer_norm=True)
+
+    def forward(self, scan_n: torch.Tensor) -> torch.Tensor:
+        if self.mlp_net is not None:
+            return run_mlp(self.mlp_net, scan_n)
+        lead = scan_n.shape[:-1]
+        x = scan_n.reshape(-1, 1, self.nx, self.ny)
+        if AMP_DTYPE is not None and x.is_cuda:
+            with torch.autocast("cuda", dtype=AMP_DTYPE):
+                y = self.proj(self.conv(x).flatten(1))
+            return y.float().view(*lead, -1)
+        return self.proj(self.conv(x).flatten(1)).view(*lead, -1)
+
+
 class Policy(nn.Module):
     """Deterministic joint-interface ODE locomotion policy:
 
@@ -290,17 +342,37 @@ class Policy(nn.Module):
         ode_delta_bound: float = 1.62,
         act_lo: torch.Tensor | list[float] | None = None,
         act_hi: torch.Tensor | list[float] | None = None,
+        scan_dim: int = 0,
+        scan_hidden: tuple[int, ...] = (128,),
+        scan_out_dim: int = 64,
+        scan_encoder_type: str = "mlp",
+        scan_shape: tuple[int, int] | None = None,
     ):
         super().__init__()
         self.hist = hist
         self.obs_dim = obs_dim
         self.act_dim = act_dim
+        self.scan_dim = int(scan_dim)
         self.ode_delta_bound = float(ode_delta_bound)
         lo = torch.full((act_dim,), -20.0, dtype=torch.float32) if act_lo is None else torch.as_tensor(act_lo, dtype=torch.float32).clone()
         hi = torch.full((act_dim,), 20.0, dtype=torch.float32) if act_hi is None else torch.as_tensor(act_hi, dtype=torch.float32).clone()
         self.register_buffer("act_lo", lo)
         self.register_buffer("act_hi", hi)
-        self.dec = mlp(obs_dim * hist, list(dec_hidden), act_dim)
+        if self.scan_dim > 0:
+            self.scan_norm = RunningNorm(self.scan_dim)
+            self.scan_enc = ScanEncoder(
+                self.scan_dim,
+                out_dim=scan_out_dim,
+                hidden=scan_hidden,
+                encoder_type=scan_encoder_type,
+                grid_shape=scan_shape,
+            )
+            dec_in = obs_dim * hist + scan_out_dim
+        else:
+            self.scan_norm = None
+            self.scan_enc = None
+            dec_in = obs_dim * hist
+        self.dec = mlp(dec_in, list(dec_hidden), act_dim)
         with torch.no_grad():
             self.dec[-1].weight.mul_(0.01)
             self.dec[-1].bias.zero_()
@@ -310,9 +382,14 @@ class Policy(nn.Module):
         self,
         obs_hist: torch.Tensor,
         a_prev: torch.Tensor | None = None,
+        scan: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        o_n = self.obs_norm(obs_hist)
-        out = run_mlp(self.dec, o_n.flatten(-2))
+        feat = self.obs_norm(obs_hist).flatten(-2)
+        if self.scan_enc is not None:
+            assert scan is not None, "Perceptive Policy requires `scan` input when scan_dim > 0"
+            z_scan = self.scan_enc(self.scan_norm(scan))
+            feat = torch.cat((feat, z_scan), dim=-1)
+        out = run_mlp(self.dec, feat)
         if a_prev is None:
             J = out.shape[-1]
             # obs layout: [q - default_q - dq0 (J), qd (J), w_b (3), g_b (3), a_prev (J), cmd (3)]
@@ -323,10 +400,49 @@ class Policy(nn.Module):
 
 
 class Critic(nn.Module):
-    def __init__(self, in_dim: int, hidden: tuple[int, ...] = (512, 256, 128)):
+    def __init__(
+        self,
+        in_dim: int,
+        hidden: tuple[int, ...] = (512, 256, 128),
+        scan_dim: int = 0,
+        scan_hidden: tuple[int, ...] = (128,),
+        scan_out_dim: int = 64,
+        scan_encoder_type: str = "mlp",
+        scan_shape: tuple[int, int] | None = None,
+    ):
         super().__init__()
-        self.net = mlp(in_dim, list(hidden), 1)
-        self.norm = RunningNorm(in_dim)
+        self.scan_dim = int(scan_dim)
+        base_dim = in_dim - self.scan_dim
+        self.norm = RunningNorm(base_dim)
+        if self.scan_dim > 0:
+            self.scan_norm = RunningNorm(self.scan_dim)
+            self.scan_enc = ScanEncoder(
+                self.scan_dim,
+                out_dim=scan_out_dim,
+                hidden=scan_hidden,
+                encoder_type=scan_encoder_type,
+                grid_shape=scan_shape,
+            )
+            net_in = base_dim + scan_out_dim
+        else:
+            self.scan_norm = None
+            self.scan_enc = None
+            net_in = base_dim
+        self.net = mlp(net_in, list(hidden), 1)
+
+    def update_norm(self, x: torch.Tensor) -> None:
+        if self.scan_enc is not None:
+            self.norm.update(x[..., : -self.scan_dim])
+            self.scan_norm.update(x[..., -self.scan_dim :])
+        else:
+            self.norm.update(x)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return run_mlp(self.net, self.norm(x)).squeeze(-1)
+        if self.scan_enc is not None:
+            base_x = x[..., : -self.scan_dim]
+            scan_x = x[..., -self.scan_dim :]
+            z_scan = self.scan_enc(self.scan_norm(scan_x))
+            feat = torch.cat((self.norm(base_x), z_scan), dim=-1)
+        else:
+            feat = self.norm(x)
+        return run_mlp(self.net, feat).squeeze(-1)

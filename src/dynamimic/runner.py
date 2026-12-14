@@ -22,7 +22,7 @@ import torch.nn as nn
 from . import networks, rotations
 from .amp import AMPDiscriminator, AMPMotionDataset, DiscMirror
 from .buffer import ReplayBuffer
-from .config import ObservationCfg, TrainCfg
+from .config import HeightScanCfg, ObservationCfg, TrainCfg
 from .dr import XiLayout
 from .dynamics import RigidBodyDynamics, discover_support_bodies
 from .env import LocomotionSim, make_sim
@@ -95,6 +95,28 @@ def _ode_action_bounds(kin: Kinematics, robot: RobotSpec, margin: float, device:
     return act_lo, act_hi
 
 
+def ckpt_height_scan_cfg(ck: dict) -> HeightScanCfg:
+    """Reconstruct ``HeightScanCfg`` from a checkpoint's saved ``args`` (disabled if absent)."""
+    a = ck.get("args", {})
+    env = a.get("env") if isinstance(a.get("env"), dict) else {}
+    obs = env.get("observations") if isinstance(env.get("observations"), dict) else {}
+    hs = obs.get("height_scan") if isinstance(obs.get("height_scan"), dict) else None
+    if not hs or not hs.get("enabled", False):
+        return HeightScanCfg(enabled=False)
+    return HeightScanCfg(
+        enabled=True,
+        size_x=tuple(hs.get("size_x", (-0.4, 1.2))),
+        size_y=tuple(hs.get("size_y", (-0.5, 0.5))),
+        resolution=float(hs.get("resolution", 0.10)),
+        noise_std=float(hs.get("noise_std", 0.02)),
+        drift_std=float(hs.get("drift_std", 0.0)),
+        clip_range=tuple(hs.get("clip_range", (-1.0, 1.0))),
+        encoder_type=str(hs.get("encoder_type", "mlp")),
+        encoder_hidden=_parse_widths(hs.get("encoder_hidden", (128,))),
+        encoder_out_dim=int(hs.get("encoder_out_dim", 64)),
+    )
+
+
 def build_policy_from_ckpt(ck: dict, robot: RobotSpec, device: str) -> tuple[Policy, int]:
     """Rebuild and load an ODE locomotion Policy from a checkpoint dict; returns ``(pi, hist)``."""
     a = ck.get("args", {})
@@ -104,6 +126,7 @@ def build_policy_from_ckpt(ck: dict, robot: RobotSpec, device: str) -> tuple[Pol
 
     Hh = int(pol.get("hist", 5))
     J = robot.num_joints
+    hs = ckpt_height_scan_cfg(ck)
     networks.AMP_DTYPE = torch.bfloat16 if amp_dtype == "bf16" else None
     pi = Policy(
         obs_dim(J),
@@ -111,6 +134,11 @@ def build_policy_from_ckpt(ck: dict, robot: RobotSpec, device: str) -> tuple[Pol
         hist=Hh,
         dec_hidden=_parse_widths(pol.get("dec_hidden", (512, 256, 128))),
         ode_delta_bound=float(pol.get("ode_delta_bound", 1.62)),
+        scan_dim=hs.num_points,
+        scan_hidden=hs.encoder_hidden,
+        scan_out_dim=hs.encoder_out_dim,
+        scan_encoder_type=hs.encoder_type,
+        scan_shape=hs.grid_shape,
     ).to(device)
     pi.load_state_dict(ck["pi"])
     pi.eval()
@@ -264,6 +292,7 @@ class DynaMimicRunner:
             heightfield=self.env.heightfield,
         ).to(device)
         act_lo, act_hi = _ode_action_bounds(self.kin, robot, pc.ode_action_margin, device)
+        hs_cfg = ec.observations.height_scan
         self.pi = Policy(
             self.mdp.obs_dim,
             self.J,
@@ -272,8 +301,21 @@ class DynaMimicRunner:
             ode_delta_bound=pc.ode_delta_bound,
             act_lo=act_lo,
             act_hi=act_hi,
+            scan_dim=self.mdp.scan_dim,
+            scan_hidden=tuple(hs_cfg.encoder_hidden),
+            scan_out_dim=hs_cfg.encoder_out_dim,
+            scan_encoder_type=hs_cfg.encoder_type,
+            scan_shape=self.mdp.scan_shape,
         ).to(device)
-        self.critic = Critic(self.mdp.critic_dim, hidden=tuple(pc.critic_hidden)).to(device)
+        self.critic = Critic(
+            self.mdp.critic_dim,
+            hidden=tuple(pc.critic_hidden),
+            scan_dim=self.mdp.scan_dim,
+            scan_hidden=tuple(hs_cfg.encoder_hidden),
+            scan_out_dim=hs_cfg.encoder_out_dim,
+            scan_encoder_type=hs_cfg.encoder_type,
+            scan_shape=self.mdp.scan_shape,
+        ).to(device)
         self.disc = AMPDiscriminator(
             self.amp_data.disc_dim,
             num_steps=self.disc_steps,
@@ -283,8 +325,9 @@ class DynaMimicRunner:
         ).to(device)
 
         self.opt_wm = MuonAdam(self.wm, [self.wm.net], lr=oc.lr, betas=(0.9, 0.999), flat_adam=True, weight_decay=oc.muon_wd)
+        pi_muon_mods = [self.pi.dec, self.pi.scan_enc] if self.pi.scan_enc is not None else [self.pi.dec]
         self.opt_pi = MuonAdam(
-            self.pi, [self.pi.dec], lr=oc.lr, betas=(oc.pi_beta1, 0.95), io=oc.pi_muon_io, weight_decay=oc.muon_wd
+            self.pi, pi_muon_mods, lr=oc.lr, betas=(oc.pi_beta1, 0.95), io=oc.pi_muon_io, weight_decay=oc.muon_wd
         )
         self.opt_v = FlatAdam(self.critic.parameters(), oc.lr)
         self.opt_disc = torch.optim.AdamW(
@@ -352,11 +395,21 @@ class DynaMimicRunner:
                 except RuntimeError:
                     skipped.append(key)
             if "pi" in ck:
-                self.pi.load_state_dict(ck.get("pi_live", ck["pi"]))
-                loaded.append("pi")
-            if self.pi_avg is not None and "pi" in ck:
-                self.pi_avg.module.load_state_dict(ck["pi"])
-                self.pi_avg.n_averaged.fill_(1)
+                try:
+                    self.pi.load_state_dict(ck.get("pi_live", ck["pi"]))
+                    loaded.append("pi")
+                    if self.pi_avg is not None:
+                        self.pi_avg.module.load_state_dict(ck["pi"])
+                        self.pi_avg.n_averaged.fill_(1)
+                except RuntimeError:
+                    # Partial load (e.g. blind -> perceptive): reuse obs_norm stats cleanly
+                    pi_sd = ck.get("pi_live", ck["pi"])
+                    matched = {k: v for k, v in pi_sd.items() if k in self.pi.state_dict() and v.shape == self.pi.state_dict()[k].shape}
+                    if matched:
+                        self.pi.load_state_dict(matched, strict=False)
+                        loaded.append(f"pi(partial:{len(matched)})")
+                    else:
+                        skipped.append("pi")
             msg = f"init: loaded {loaded} from {rc.init} (it {ck.get('iteration', '?')})"
             if skipped:
                 msg += f"; skipped {skipped} (input dim changed)"
@@ -422,7 +475,8 @@ class DynaMimicRunner:
         return loss, e_state[:, -1], l_state.detach(), l_wrench.detach(), l_res.detach()
 
     def _imag_step(self, S, o_hist, a_prev, cmd, xi, xi_n):
-        a = self.pi(o_hist, a_prev=a_prev)
+        scan = self.mdp.height_scan(S, noisy=True)
+        a = self.pi(o_hist, a_prev=a_prev, scan=scan)
         S1, W_world, _ = self.wm.step_with_forces(S, a, a_prev, xi, xi_n)
         foot_f = W_world[:, :, self._foot_support_idx, :3].mean(dim=1)  # (B, 2, 3) Newtons
         o1 = self.mdp.add_noise(self.mdp.obs(S1, a, xi, cmd))
@@ -787,7 +841,9 @@ class DynaMimicRunner:
 
         loss = -J_ret.mean()
         if pc.pi_sym > 0 and self.mirror is not None:
-            a0_mir = self.pi(self.mirror.obs(o_hist0), a_prev=self.mirror.joints(a_prev0))
+            scan0 = self.mdp.height_scan(S0, noisy=True)
+            scan0_mir = self.mdp.mirror_scan(scan0) if scan0 is not None else None
+            a0_mir = self.pi(self.mirror.obs(o_hist0), a_prev=self.mirror.joints(a_prev0), scan=scan0_mir)
             l_sym = ((a0_mir - self.mirror.joints(imag_actions[0])) ** 2).mean()
             loss = loss + pc.pi_sym * l_sym
         if pc.sil > 0:
@@ -845,7 +901,7 @@ class DynaMimicRunner:
             cmd_c = cmd.unsqueeze(0).expand(self.HZ + 1, -1, -1).flatten(0, 1)
             xi_c = xi_n.unsqueeze(0).expand(self.HZ + 1, -1, -1).flatten(0, 1)
             X = self.critic_input_c(S_c, cmd_c, xi_c).view(self.HZ + 1, B, -1)
-        self.critic.norm.update(X)
+        self.critic.update_norm(X)
         with torch.no_grad():
             if pc.v_clip > 0:
                 v_raw = self.critic(X)
@@ -896,13 +952,18 @@ class DynaMimicRunner:
     def _collect_core(self):
         env, cg = self.env, self._cg
         o = env.observe()
+        scan = env.observe_scan()
         fresh = env.ep_step == 0
         self.obs_hist.copy_(torch.where(fresh[:, None, None], o.unsqueeze(1), torch.cat((self.obs_hist[:, 1:], o.unsqueeze(1)), 1)))
         if self.mirror is not None:
             self.pi.obs_norm.update(torch.cat((o, self.mirror.obs(o)), dim=0))
+            if scan is not None:
+                self.pi.scan_norm.update(torch.cat((scan, self.mdp.mirror_scan(scan)), dim=0))
         else:
             self.pi.obs_norm.update(o)
-        a = self.pi(self.obs_hist)
+            if scan is not None:
+                self.pi.scan_norm.update(scan)
+        a = self.pi(self.obs_hist, scan=scan)
         if self.pc.action_noise > 0:
             a = a + torch.randn_like(a) * self.pc.action_noise
         out = env.step_core(a)
@@ -1203,7 +1264,7 @@ class DynaMimicRunner:
         kin = Kinematics(robot, device)
         mdp = MDP(
             kin, robot, torch.tensor(robot.default_joint_pos_list(), device=device),
-            XiLayout(robot, device).dim, ObservationCfg(enable_corruption=False),
+            XiLayout(robot, device).dim, ObservationCfg(enable_corruption=False, height_scan=ckpt_height_scan_cfg(ck)),
         )
         pi, Hh = build_policy_from_ckpt(ck, robot, device)
 
@@ -1237,7 +1298,7 @@ class DynaMimicRunner:
         for _ in range(steps):
             o = env.observe()
             hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
-            a = pi(hist)
+            a = pi(hist, scan=env.observe_scan())
             out = env.step_eval(a)
             live = (~env.done_eval).float()
             S = env.state()

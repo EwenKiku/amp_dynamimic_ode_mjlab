@@ -90,3 +90,10 @@ def rp1_amp_rough_rl_cfg() -> RlCfg:
     cfg.policy.pi_mirror = 0.0
     cfg.policy.pi_sym = 0.5
     return cfg
+
+
+def rp1_amp_perceptive_rl_cfg() -> RlCfg:
+    """RL config for RP1-AMP-Perceptive (higher task priority so flat-ground AMP does not inhibit stair stepping)."""
+    cfg = rp1_amp_rough_rl_cfg()
+    cfg.amp.task_style_lerp = 0.72
+    return cfg

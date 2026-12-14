@@ -19,12 +19,14 @@ from dynamimic.config import (
     CommandCfg,
     EnvCfg,
     EventsCfg,
+    HeightScanCfg,
     ObservationCfg,
     PushEventCfg,
     ResetNoiseCfg,
     RewardTermCfg,
     SimCfg,
     StartupDRCfg,
+    SubTerrainSpec,
     TerrainCfg,
     TerminationTermCfg,
 )
@@ -204,12 +206,13 @@ def rp1_amp_env_cfg() -> EnvCfg:
 
 
 def rp1_amp_rough_env_cfg() -> EnvCfg:
-    """Assemble RP1-AMP-Rough: procedural slopes, rough noise, waves, and small steps with curriculum."""
+    """Assemble RP1-AMP-Rough: blind locomotion over slopes, rough noise, waves, and small steps."""
     cfg = rp1_amp_env_cfg()
-    cfg.sim.njmax = 600
-    cfg.sim.nconmax = 192
+    cfg.sim.num_envs = 2048
+    cfg.sim.njmax = 500
+    cfg.sim.nconmax = 128
     cfg.terrain = TerrainCfg(
-        kind="rough",
+        kind="generator",
         num_rows=6,
         num_cols=6,
         patch_size=(8.0, 8.0),
@@ -217,17 +220,149 @@ def rp1_amp_rough_env_cfg() -> EnvCfg:
         curriculum=True,
         max_init_level=2,
         heightfield_res=0.05,
-        flat_prop=0.15,
-        rough_prop=0.30,
-        slope_prop=0.25,
-        wave_prop=0.15,
-        stairs_prop=0.15,
-        rough_noise_range=(0.01, 0.06),
-        slope_range=(0.0, 0.22),
-        wave_amplitude_range=(0.01, 0.08),
-        step_height_range=(0.01, 0.05),
+        sub_terrains={
+            "flat": SubTerrainSpec(kind="flat", proportion=0.15),
+            "random_rough": SubTerrainSpec(
+                kind="rough",
+                proportion=0.30,
+                params={"noise_range": (0.01, 0.06), "noise_step": 0.01, "border_width": 0.25},
+            ),
+            "pyramid_slope": SubTerrainSpec(
+                kind="slope",
+                proportion=0.125,
+                params={"slope_range": (0.0, 0.22), "platform_width": 2.0, "border_width": 0.25},
+            ),
+            "pyramid_slope_inv": SubTerrainSpec(
+                kind="slope_inv",
+                proportion=0.125,
+                params={"slope_range": (0.0, 0.22), "platform_width": 2.0, "border_width": 0.25},
+            ),
+            "wave": SubTerrainSpec(
+                kind="wave",
+                proportion=0.15,
+                params={"amplitude_range": (0.01, 0.08), "num_waves": 4, "border_width": 0.25},
+            ),
+            "small_stairs": SubTerrainSpec(
+                kind="stairs_up",
+                proportion=0.15,
+                params={
+                    "step_height_range": (0.01, 0.05),
+                    "step_width": 0.35,
+                    "platform_width": 2.5,
+                    "border_width": 0.5,
+                },
+            ),
+        },
     )
     # Slightly conservative max speed on blind rough terrain
     cfg.commands.lin_vel_x = (-0.5, 1.8)
     cfg.commands.lin_vel_y = (-0.5, 0.5)
+    return cfg
+
+
+def rp1_amp_perceptive_env_cfg() -> EnvCfg:
+    """Assemble RP1-AMP-Perceptive: height-scan policy for up/down stairs, random grids, and slopes."""
+    cfg = rp1_amp_env_cfg()
+    cfg.sim.num_envs = 2048
+    cfg.sim.njmax = 500
+    cfg.sim.nconmax = 128
+    cfg.observations.height_scan = HeightScanCfg(
+        enabled=True,
+        size_x=(-0.3, 0.9),
+        size_y=(-0.36, 0.36),
+        resolution=0.06,
+        noise_std=0.015,
+        drift_std=0.0,
+        clip_range=(-1.0, 1.0),
+        encoder_type="mlp",
+        encoder_hidden=(128,),
+        encoder_out_dim=64,
+    )
+    cfg.terrain = TerrainCfg(
+        kind="generator",
+        num_rows=8,
+        num_cols=8,
+        patch_size=(8.0, 8.0),
+        border_width=10.0,
+        curriculum=True,
+        max_init_level=2,
+        heightfield_res=0.04,
+        sub_terrains={
+            "flat": SubTerrainSpec(kind="flat", proportion=0.10),
+            "random_rough": SubTerrainSpec(
+                kind="rough",
+                proportion=0.15,
+                params={"noise_range": (0.01, 0.05), "noise_step": 0.01, "border_width": 0.25},
+            ),
+            "pyramid_slope": SubTerrainSpec(
+                kind="slope",
+                proportion=0.10,
+                params={"slope_range": (0.0, 0.22), "platform_width": 2.0, "border_width": 0.25},
+            ),
+            "pyramid_slope_inv": SubTerrainSpec(
+                kind="slope_inv",
+                proportion=0.10,
+                params={"slope_range": (0.0, 0.22), "platform_width": 2.0, "border_width": 0.25},
+            ),
+            "stairs_up": SubTerrainSpec(
+                kind="stairs_up",
+                proportion=0.25,
+                params={
+                    "step_height_range": (0.03, 0.16),
+                    "step_width": 0.32,
+                    "platform_width": 2.5,
+                    "border_width": 0.5,
+                },
+            ),
+            "stairs_down": SubTerrainSpec(
+                kind="stairs_down",
+                proportion=0.20,
+                params={
+                    "step_height_range": (0.03, 0.16),
+                    "step_width": 0.32,
+                    "platform_width": 2.5,
+                    "border_width": 0.5,
+                },
+            ),
+            "random_grid": SubTerrainSpec(
+                kind="random_grid",
+                proportion=0.10,
+                params={
+                    "grid_width": 0.45,
+                    "grid_height_range": (0.02, 0.10),
+                    "platform_width": 2.0,
+                    "border_width": 0.25,
+                },
+            ),
+        },
+    )
+    cfg.rewards["feet_stumble"].weight = -3.0
+    cfg.rewards["feet_edge"] = RewardTermCfg(
+        func=rew.feet_edge,
+        weight=-2.5,
+        params={
+            "toe_offset": 0.10,
+            "heel_offset": 0.08,
+            "width_offset": 0.04,
+            "edge_threshold": 0.025,
+            "scale": 0.05,
+            "contact_force_threshold": 10.0,
+        },
+    )
+    cfg.rewards["feet_stair_clearance"] = RewardTermCfg(
+        func=rew.feet_stair_clearance,
+        weight=-3.0,
+        params={
+            "toe_offset": 0.12,
+            "ahead_offset": 0.20,
+            "margin": 0.045,
+            "foot_height_offset": 0.05,
+            "step_threshold": 0.02,
+            "scale": 0.06,
+            "contact_force_threshold": 10.0,
+            "standing_threshold": 0.05,
+        },
+    )
+    cfg.commands.lin_vel_x = (-0.4, 1.4)
+    cfg.commands.lin_vel_y = (-0.4, 0.4)
     return cfg

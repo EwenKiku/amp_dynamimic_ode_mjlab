@@ -12,6 +12,7 @@ from .motion import CONTROL_DT
 from .rewards import compile_reward_terms, compute_reward_terms, is_standing_cmd
 from .robot import RobotSpec
 from .rotations import mv3, yaw_mat
+from .terrains import make_scan_grid
 from .terminations import (
     compile_termination_terms,
     default_terminations,
@@ -109,7 +110,11 @@ class MDP:
         self.num_j = J
         self.obs_dim = obs_dim(J)
         self.xi_dim = xi_dim
-        self.critic_dim = inv_dim(J) + 4 + xi_dim + (4 if heightfield is not None else 0)
+        self.scan_cfg = obs_cfg.height_scan
+        self.scan_dim = self.scan_cfg.num_points
+        self.scan_shape = self.scan_cfg.grid_shape
+        self.scan_offsets = make_scan_grid(self.scan_cfg, str(dev)) if self.scan_dim > 0 else None
+        self.critic_dim = inv_dim(J) + 4 + xi_dim + (4 if heightfield is not None else 0) + self.scan_dim
         self.obs_noise = obs_noise(obs_cfg, J).to(dev)
 
         tracked_names = [kin.body_names[i] for i in kin.tracked_idx]
@@ -136,7 +141,30 @@ class MDP:
     def set_heightfield(self, heightfield) -> None:
         """Attach a GPU ``HeightField`` after simulator compilation and update ``critic_dim``."""
         self.heightfield = heightfield
-        self.critic_dim = inv_dim(self.num_j) + 4 + self.xi_dim + (4 if heightfield is not None else 0)
+        self.critic_dim = inv_dim(self.num_j) + 4 + self.xi_dim + (4 if heightfield is not None else 0) + self.scan_dim
+
+    def height_scan(self, S, *, noisy: bool = False) -> torch.Tensor | None:
+        """Differentiable robot-heading-frame local heightmap scan (``None`` when disabled)."""
+        if self.scan_dim == 0 or self.scan_offsets is None:
+            return None
+        p, R = S[0], S[1]
+        lo, hi = self.scan_cfg.clip_range
+        if self.heightfield is not None:
+            scan = self.heightfield.query_scan(p, R, self.scan_offsets, (lo, hi))
+        else:
+            scan = (-p[..., 2:3]).expand(*p.shape[:-1], self.scan_dim).clamp(lo, hi)
+        if noisy and self.obs_cfg.enable_corruption:
+            if self.scan_cfg.noise_std > 0:
+                scan = scan + torch.randn_like(scan) * self.scan_cfg.noise_std
+            if self.scan_cfg.drift_std > 0:
+                scan = scan + torch.randn_like(scan[..., :1]) * self.scan_cfg.drift_std
+            scan = scan.clamp(lo, hi)
+        return scan
+
+    def mirror_scan(self, scan: torch.Tensor) -> torch.Tensor:
+        """Sagittal left-right flip of a flattened ``(Nx, Ny)`` heading-frame height scan."""
+        nx, ny = self.scan_shape
+        return scan.unflatten(-1, (nx, ny)).flip(-1).flatten(-2)
 
     def obs(self, S, a_prev: torch.Tensor, xi: torch.Tensor, cmd: torch.Tensor) -> torch.Tensor:
         """Noise-free proprioceptive observation + 3D velocity command."""
@@ -219,14 +247,19 @@ class MDP:
         """Privileged critic state features: invariant state, velocity command, standing flag, sim context, and optional terrain."""
         still = is_standing_cmd(cmd, self.standing_threshold).float().unsqueeze(-1)
         if self.heightfield is None:
-            return torch.cat((invariant_features(S), cmd, still, xi_n), -1)
-        p, R, v, w, q, qd = S
-        base_h, base_slope = self.heightfield.query_height_and_slope(p[..., :2])
-        # Rotate world XY slope into heading frame
-        Ht = yaw_mat(R).transpose(-1, -2)
-        slope_3 = torch.cat((base_slope, torch.zeros_like(base_h).unsqueeze(-1)), dim=-1)
-        slope_h = mv3(Ht, slope_3)[..., :2]
-        bp = self.kin.forward(p, R, v, w, q, qd)[0]
-        fp = bp[..., self.feet, :]
-        foot_clr = fp[..., 2] - self.heightfield.query_height(fp[..., :2])
-        return torch.cat((invariant_features(S, ground_z=base_h), cmd, still, xi_n, slope_h, foot_clr), -1)
+            base = torch.cat((invariant_features(S), cmd, still, xi_n), -1)
+        else:
+            p, R, v, w, q, qd = S
+            base_h, base_slope = self.heightfield.query_height_and_slope(p[..., :2])
+            # Rotate world XY slope into heading frame
+            Ht = yaw_mat(R).transpose(-1, -2)
+            slope_3 = torch.cat((base_slope, torch.zeros_like(base_h).unsqueeze(-1)), dim=-1)
+            slope_h = mv3(Ht, slope_3)[..., :2]
+            bp = self.kin.forward(p, R, v, w, q, qd)[0]
+            fp = bp[..., self.feet, :]
+            foot_clr = fp[..., 2] - self.heightfield.query_height(fp[..., :2])
+            base = torch.cat((invariant_features(S, ground_z=base_h), cmd, still, xi_n, slope_h, foot_clr), -1)
+        if self.scan_dim > 0:
+            scan = self.height_scan(S, noisy=False)
+            return torch.cat((base, scan), -1)
+        return base

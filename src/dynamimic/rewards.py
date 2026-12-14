@@ -55,10 +55,12 @@ class RewardCtx(NamedTuple):
     soft_lo: torch.Tensor
     soft_hi: torch.Tensor
     fp: torch.Tensor | None
+    fR: torch.Tensor | None
     fv: torch.Tensor | None
     fz: torch.Tensor | None
     fxy: torch.Tensor | None
     foot_ground_z: torch.Tensor | None
+    heightfield: Any
     total_weight: float
 
 
@@ -198,6 +200,76 @@ def feet_clearance(
 
 
 @_foot_reward
+def feet_edge(
+    ctx: RewardCtx,
+    toe_offset: float = 0.10,
+    heel_offset: float = 0.08,
+    width_offset: float = 0.04,
+    edge_threshold: float = 0.025,
+    scale: float = 0.05,
+    contact_force_threshold: float = 10.0,
+) -> torch.Tensor:
+    """Penalize landing on stair edges or stepping-stone borders where toe/heel/sides overhang a height drop."""
+    if ctx.heightfield is None or ctx.fp is None or ctx.fR is None or ctx.fz is None or ctx.foot_ground_z is None:
+        return torch.zeros_like(ctx.v_yaw[..., 0])
+    fx = ctx.fR[..., :2, 0]  # foot forward XY (..., 2, 2)
+    fy = ctx.fR[..., :2, 1]  # foot lateral XY (..., 2, 2)
+    xy_c = ctx.fp[..., :2]
+    pts = torch.stack(
+        (
+            xy_c + toe_offset * fx,
+            xy_c - heel_offset * fx,
+            xy_c + width_offset * fy,
+            xy_c - width_offset * fy,
+        ),
+        dim=-2,
+    )  # (..., 2, 4, 2)
+    h_pts = ctx.heightfield.query_height(pts)  # (..., 2, 4)
+    dh_max = (h_pts - ctx.foot_ground_z.unsqueeze(-1)).abs().amax(dim=-1)  # (..., 2)
+    edge_err = torch.tanh(torch.relu(dh_max - edge_threshold) / max(scale, 1e-3))
+    c_foot = torch.sigmoid((ctx.fz - contact_force_threshold) / 5.0)
+    return (c_foot * edge_err).sum(-1)
+
+
+@_foot_reward
+def feet_stair_clearance(
+    ctx: RewardCtx,
+    toe_offset: float = 0.12,
+    ahead_offset: float = 0.20,
+    margin: float = 0.045,
+    foot_height_offset: float = 0.05,
+    step_threshold: float = 0.02,
+    scale: float = 0.06,
+    contact_force_threshold: float = 10.0,
+    standing_threshold: float = 0.05,
+) -> torch.Tensor:
+    """Penalize swing-foot toe penetration / insufficient clearance above upcoming stair risers (zero on flat ground)."""
+    if ctx.heightfield is None or ctx.fp is None or ctx.fR is None or ctx.fz is None or ctx.foot_ground_z is None:
+        return torch.zeros_like(ctx.v_yaw[..., 0])
+    fx = ctx.fR[..., :2, 0]  # foot forward XY (..., 2, 2)
+    xy_c = ctx.fp[..., :2]
+    pts = torch.stack(
+        (
+            xy_c,
+            xy_c + toe_offset * fx,
+            xy_c + ahead_offset * fx,
+        ),
+        dim=-2,
+    )  # (..., 2, 3, 2)
+    h_pts = ctx.heightfield.query_height(pts)  # (..., 2, 3)
+    h_ahead = h_pts.amax(dim=-1)
+    h_min = h_pts.amin(dim=-1)
+    # Active only near actual terrain height jumps (strictly 0 on flat ground)
+    step_gate = torch.tanh(torch.relu(h_ahead - h_min - step_threshold) / 0.03)
+    foot_bottom_z = ctx.fp[..., 2] - foot_height_offset
+    pen = torch.relu((h_ahead + margin) - foot_bottom_z)
+    pen_norm = torch.tanh(pen / max(scale, 1e-3))
+    swing = 1.0 - torch.sigmoid((ctx.fz - contact_force_threshold) / 5.0)
+    moving = (1.0 - is_standing_cmd(ctx.cmd, standing_threshold).float()).unsqueeze(-1)
+    return (moving * swing * step_gate * pen_norm).sum(-1)
+
+
+@_foot_reward
 def single_support(
     ctx: RewardCtx,
     contact_force_threshold: float = 10.0,
@@ -252,10 +324,11 @@ def compute_reward_terms(
     w_b = mv3(Rt, w)
     g_b = -R[..., 2, :]
 
-    fp = fv = fz = fxy = foot_ground_z = None
+    fp = fR = fv = fz = fxy = foot_ground_z = None
     if foot_forces is not None and any(needs_foot for _, _, _, _, needs_foot in active_terms):
-        bp, _, bv, _ = kin.forward(p, R, v, w, q, qd)
+        bp, bR, bv, _ = kin.forward(p, R, v, w, q, qd)
         fp = bp[..., feet_idx, :]
+        fR = bR[..., feet_idx, :, :]
         fv = bv[..., feet_idx, :]
         fz = foot_forces[..., 2]
         fxy = torch.sqrt((foot_forces[..., :2] ** 2).sum(-1) + 1e-6)
@@ -268,7 +341,8 @@ def compute_reward_terms(
         cmd=cmd, a=a, a_prev=a_prev,
         default_q=default_q, stand_joint_w=stand_joint_w,
         soft_lo=soft_lo, soft_hi=soft_hi,
-        fp=fp, fv=fv, fz=fz, fxy=fxy, foot_ground_z=foot_ground_z, total_weight=total_weight,
+        fp=fp, fR=fR, fv=fv, fz=fz, fxy=fxy,
+        foot_ground_z=foot_ground_z, heightfield=heightfield, total_weight=total_weight,
     )
 
     terms: dict[str, torch.Tensor] = {}

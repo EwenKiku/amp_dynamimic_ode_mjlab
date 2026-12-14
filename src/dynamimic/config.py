@@ -44,38 +44,68 @@ class SimCfg:
 
 
 @dataclass
-class TerrainCfg:
-    """Terrain geometry, procedural rough-terrain recipe, curriculum, and GPU heightfield settings."""
+class SubTerrainSpec:
+    """Declarative sub-terrain recipe entry (dispatched by ``dynamimic.terrains``)."""
 
-    kind: str = "plane"  # "plane" or "rough"
-    num_rows: int = 6  # difficulty levels when kind == "rough"
-    num_cols: int = 6  # terrain columns when kind == "rough"
+    kind: str  # "flat", "rough", "slope", "slope_inv", "wave", "stairs_up", "stairs_down", "random_grid", "stepping_stones", "narrow_beams"
+    proportion: float = 0.0
+    params: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class TerrainCfg:
+    """Terrain geometry, declarative sub-terrain recipe, curriculum, and GPU heightfield settings."""
+
+    kind: str = "plane"  # "plane" or "generator" (also accepts legacy "rough")
+    num_rows: int = 6  # difficulty levels when kind != "plane"
+    num_cols: int = 6  # terrain columns when kind != "plane"
     patch_size: tuple[float, float] = (8.0, 8.0)
     border_width: float = 10.0
     curriculum: bool = True
     max_init_level: int = 2
     heightfield_res: float = 0.05  # GPU differentiable heightmap cell size (m)
-    # Sub-terrain proportions & difficulty-1.0 amplitudes (used when kind == "rough")
-    flat_prop: float = 0.15
-    rough_prop: float = 0.30
-    slope_prop: float = 0.25
-    wave_prop: float = 0.15
-    stairs_prop: float = 0.15
-    rough_noise_range: tuple[float, float] = (0.01, 0.06)
-    slope_range: tuple[float, float] = (0.0, 0.22)  # ~12.4 deg max slope
-    wave_amplitude_range: tuple[float, float] = (0.01, 0.08)
-    step_height_range: tuple[float, float] = (0.01, 0.05)  # 1-5 cm small steps for blind rough
+    sub_terrains: dict[str, SubTerrainSpec] = field(default_factory=dict)
+
+
+@dataclass
+class HeightScanCfg:
+    """Optional robot-centric local terrain heightmap scan for perceptive policies."""
+
+    enabled: bool = False
+    size_x: tuple[float, float] = (-0.4, 1.2)  # behind / ahead of robot (m)
+    size_y: tuple[float, float] = (-0.5, 0.5)  # right / left of robot (m)
+    resolution: float = 0.10  # grid spacing (m)
+    noise_std: float = 0.02  # per-point Gaussian elevation noise (m)
+    drift_std: float = 0.0  # optional global Z bias noise (m)
+    clip_range: tuple[float, float] = (-1.0, 1.0)
+    encoder_type: str = "mlp"  # "mlp" or "cnn"
+    encoder_hidden: tuple[int, ...] = (128,)
+    encoder_out_dim: int = 64
+
+    @property
+    def grid_shape(self) -> tuple[int, int]:
+        nx = max(int(round((self.size_x[1] - self.size_x[0]) / self.resolution)) + 1, 2)
+        ny = max(int(round((self.size_y[1] - self.size_y[0]) / self.resolution)) + 1, 2)
+        return nx, ny
+
+    @property
+    def num_points(self) -> int:
+        if not self.enabled:
+            return 0
+        nx, ny = self.grid_shape
+        return nx * ny
 
 
 @dataclass
 class ObservationCfg:
-    """Actor proprioceptive observation noise half-widths (uniform [-x, +x])."""
+    """Actor proprioceptive observation noise half-widths and optional perceptive height scan."""
 
     enable_corruption: bool = True
     noise_joint_pos: float = 0.01
     noise_joint_vel: float = 0.5
     noise_ang_vel: float = 0.2
     noise_gravity: float = 0.05
+    height_scan: HeightScanCfg = field(default_factory=HeightScanCfg)
 
 
 @dataclass
@@ -297,7 +327,7 @@ class TrainCfg:
 
     def __post_init__(self) -> None:
         assert not (self.rl.resume and self.rl.init), "Specify at most one of rl.resume or rl.init"
-        assert self.env.terrain.kind in ("plane", "rough"), f"Unsupported terrain.kind: {self.env.terrain.kind}"
+        assert self.env.terrain.kind in ("plane", "generator", "rough"), f"Unsupported terrain.kind: {self.env.terrain.kind}"
         assert self.rl.amp_dtype in ("none", "bf16"), f"Unsupported amp_dtype: {self.rl.amp_dtype}"
         assert self.rl.policy.ode_delta_bound >= 0, "ode_delta_bound must be >= 0"
         assert self.rl.policy.ode_action_margin >= 0, "ode_action_margin must be >= 0"
